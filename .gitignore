@@ -12,9 +12,11 @@ deploy/memory.env
 /docs/ph-design-report.docx
 
 # Build output
+target/
 dist/
 
 # Database files
+*.redb
 *.db
 *.db-journal
 *.db-wal

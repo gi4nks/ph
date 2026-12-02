@@ -1,0 +1,18 @@
+[package]
+name = "ph"
+version = "2.0.0"
+edition = "2021"
+description = "Pure-Rust local-first CLI and MCP server for capturing, searching, and recalling AI coding history and project memories"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+owo-colors = "4"
+redb = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"

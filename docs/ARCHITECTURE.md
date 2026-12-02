@@ -1,67 +1,41 @@
-# PH Architecture
+# Architecture
 
-PH is a local-first plain-text CLI, SQLite store, and stdio MCP server for capturing AI coding interactions and retrieving project context.
+`ph` is a pure-Rust (`edition = "2021"`) single-binary CLI and MCP stdio server designed for fast startup (<5ms) and zero external runtime or C-library dependencies.
 
-## Component Overview
+## Storage (`src/db.rs`)
 
-```mermaid
-flowchart LR
-    subgraph Tools["Coding Tools & Clients"]
-        Hooks["Native Hooks\n(Claude, Codex, Gemini, OpenCode, AGY)"]
-        CLI["PH CLI (src/cli.ts)"]
-        MCP["MCP stdio (src/mcp/)"]
-    end
+Data lives in a single ACID `redb` file (`~/.ph/ph.redb`, overridable via `PH_DB` or `PH_HOME`):
 
-    subgraph Core["PH Core (Node.js 22+ / TypeScript ESM)"]
-        Capture["Capture & Importers\n(src/capture/, src/importer/)"]
-        Context["Context & Memory\n(src/context/, src/memory/)"]
-        Analyzer["Optional AI & Embeddings\n(src/ai/, src/embedding/)"]
-        Sync["Sync & HTTP Server\n(src/sync/, src/server/)"]
-    end
+| Table | Key | Value | Purpose |
+|---|---|---|---|
+| `meta` | `&str` | `u64` | Auto-increment counters (`next_interaction_id`, `next_memory_id`) |
+| `interactions` | `u64` | JSON (`Interaction`) | Captured prompts, responses, `project`, `workdir`, `session_id`, `starred`, `synced_to_sapiens` |
+| `capture_hashes` | `&str` (SHA-256) | `u64` | O(1) contextual deduplication across hooks and imports |
+| `token_index` | `&str` | JSON `Vec<u64>` | Inverted index for pure-Rust BM25 full-text search |
+| `embeddings` | `u64` | JSON `Vec<f32>` | Optional vector embeddings for Reciprocal Rank Fusion (`search_hybrid`) |
+| `memories` | `u64` | JSON (`MemoryRecord`) | Durable project/work memories with `hub_sync_status` (`local`/`synced`/`pending`) and `forgotten` flag |
 
-    subgraph Storage["Local & Optional Remote Storage"]
-        DB["SQLite (~/.prompt_history.db)\nSchema v6 + FTS5 + sqlite-vec"]
-        Hub["Optional Memory Hub\n(PH_MEMORY_HUB_API_KEY)"]
-        Remote["Optional Raw History Remote\n(PH_REMOTE_URL)"]
-    end
+## Configuration (`src/config.rs`, `src/setup.rs`)
 
-    Hooks --> Capture
-    CLI --> Capture
-    CLI --> Context
-    MCP --> Context
-    Capture --> DB
-    Context --> DB
-    Context --> Hub
-    Analyzer --> DB
-    Sync --> DB
-    Sync --> Remote
-```
+- Stored in `~/.ph/config.json` with `0600` file permissions on Unix.
+- Supports `PH_HOME`, `PH_DB`, `PH_SAPIENS_URL`, `PH_SAPIENS_TOKEN`, and `PH_SAPIENS_SCOPE` environment overrides.
+- `sapiens_enabled` (`bool`, default `false`) cleanly toggles remote Sapiens integration without erasing saved URL/scope/token settings.
 
-## Capture and Context Flow
+## AI & Retrieval (`src/ai.rs`, `src/context.rs`)
 
-```mermaid
-sequenceDiagram
-    participant Tool as AI Coding CLI
-    participant Hook as ph hook <tool>
-    participant DB as SQLite (Schema v6)
-    participant BG as Background Worker
+- OpenAI-compatible HTTP client over `reqwest` (`rustls-tls`) for `/models`, `/chat/completions` (`ph analyze`), and `/embeddings` (`ph embed-all`).
+- `ph context` combines non-sensitive local memories, optional Sapiens shared memories, and recent/relevant interactions under a unified `--budget` character ceiling.
 
-    Tool->>Hook: Completed turn payload
-    Hook->>DB: Insert with contextual capture_hash (dedup)
-    Hook-->>Tool: Exit immediately (non-blocking)
-    Hook-)BG: Spawn detached follow-up (if configured)
-    BG->>DB: Optional analysis / embedding / memory extraction
-```
+## Optional Sapiens Remote (`src/sapiens.rs`)
 
-## Storage & Security Boundaries
+- Instead of running a separate `ph` HTTP server, `ph` optionally connects to an external Sapiens instance (`/live`, `/v1/memories/search`, `/v1/proposals`).
+- Failed or offline writes fall back to `hub_sync_status = "pending"` and can be flushed via `ph memory sync` or `ph remote push`.
 
-- **Local-first by default:** interactions stay in `~/.prompt_history.db` (SQLite + FTS5 + optional `sqlite-vec` partitioned by `project`).
-- **Sensitive records:** personal and sensitive memories are excluded from default `ph context`, `ph search`, and MCP responses.
-- **Separated remote channels:** `PH_MEMORY_HUB_API_KEY` syncs only derived work/project memories (with local `pending` queue fallback); `PH_REMOTE_URL` is a separate explicit opt-in for raw history push/pull.
+## MCP Stdio Server (`src/mcp.rs`)
 
-## Further Reading
-
-- [User Manual](ph-manual.md)
-- [Capture Hook Guide](hooks.md)
-- [Memory Hub Operations](memory-hub.md)
-- [Feature Specifications](specs/SPEC-INDEX.md)
+Implements JSON-RPC 2.0 over stdin/stdout exposing:
+- `search_history`
+- `get_interaction`
+- `get_project_context`
+- `search_memories`
+- `save_memory`

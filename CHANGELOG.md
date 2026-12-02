@@ -1,3 +1,19 @@
+# [2.0.0](https://github.com/gi4nks/ph/compare/v1.11.0...v2.0.0) (2026-12-02)
+
+
+### Breaking Changes
+
+* **Pure-Rust rewrite**: replaced TypeScript/Node.js runtime, SQLite (`better-sqlite3`), and `sqlite-vec` with a single zero-C Rust binary backed by `redb` (`~/.ph/ph.redb`) and `rustls`.
+
+### Features
+
+* **Storage & Search**: `redb` ACID store with SHA-256 `capture_hash` deduplication, secret redaction, pure-Rust BM25 inverted index, local vector embeddings (`ph embed-all`), and Reciprocal Rank Fusion (`ph search --semantic`).
+* **Setup & Config**: added `ph version`, interactive `ph setup` wizard (`~/.ph/config.json`, mode `0600`), `ph settings` alias, and provider-free OpenAI-compatible `endpoint` + `api_key` + `model` configuration.
+* **Capture, Import & Wrapper**: `ph hook <tool>` (`--cwd` / `--workdir`), `ph import <claude|codex|gemini|agy|opencode|all>`, and `ph wrap <tool>` / direct external CLI wrapping.
+* **AI Analysis**: `ph models` and `ph analyze <id> [--save]` with reasoning-model support (`think: false`, `enable_thinking: false`, `reasoning_content` fallback).
+* **Optional Sapiens Remote**: added `sapiens_enabled` toggle (`ph sapiens on|off`), offline `pending` memory queue (`ph memory sync|retry`), `ph remote status|push`, and `ph context` integration.
+* **Inspection, Maintenance & MCP**: styled `ph status` and `ph config`, `ph sessions`, `ph timeline`, `ph export`, `ph vacuum`, and 5-tool JSON-RPC 2.0 `ph mcp` stdio server.
+
 # [1.11.0](https://github.com/gi4nks/ph/compare/v1.10.0...v1.11.0) (2026-11-21)
 
 
