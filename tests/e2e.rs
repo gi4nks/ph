@@ -1,0 +1,533 @@
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use tempfile::tempdir;
+
+fn ph_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ph")
+}
+
+fn run_ph(home: &Path, args: &[&str], stdin_data: Option<&str>) -> Output {
+    let mut cmd = Command::new(ph_bin());
+    cmd.args(args)
+        .env("PH_HOME", home)
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().expect("failed to spawn ph binary");
+    if let Some(input) = stdin_data {
+        let mut sin = child.stdin.take().unwrap();
+        sin.write_all(input.as_bytes()).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn stdout_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn e2e_version_config_settings_and_sapiens_toggle() {
+    let tmp = tempdir().unwrap();
+
+    let v = run_ph(tmp.path(), &["version"], None);
+    assert!(v.status.success());
+    assert!(stdout_str(&v).contains("sapiens:off"));
+
+    assert!(run_ph(
+        tmp.path(),
+        &["config", "set", "endpoint", "http://localhost:8000/v1"],
+        None
+    )
+    .status
+    .success());
+    assert!(run_ph(
+        tmp.path(),
+        &["settings", "set", "model", "qwen3.5:9b-mlx"],
+        None
+    )
+    .status
+    .success());
+
+    assert!(run_ph(
+        tmp.path(),
+        &["sapiens", "url", "http://localhost:8787"],
+        None
+    )
+    .status
+    .success());
+    let v_on = run_ph(tmp.path(), &["version"], None);
+    assert!(stdout_str(&v_on).contains("sapiens:http://localhost:8787"));
+
+    assert!(run_ph(tmp.path(), &["sapiens", "off"], None)
+        .status
+        .success());
+    let v_off = run_ph(tmp.path(), &["version"], None);
+    assert!(stdout_str(&v_off).contains("sapiens:off"));
+
+    let settings = run_ph(tmp.path(), &["settings"], None);
+    let s_out = stdout_str(&settings);
+    assert!(s_out.contains("endpoint:") && s_out.contains("http://localhost:8000/v1"));
+    assert!(s_out.contains("model:") && s_out.contains("qwen3.5:9b-mlx"));
+    assert!(s_out.contains("sapiens_enabled:") && s_out.contains("off"));
+    assert!(s_out.contains("sapiens_url:") && s_out.contains("http://localhost:8787"));
+}
+
+#[test]
+fn e2e_setup_hook_dedup_search_show_star_and_cleanup() {
+    let tmp = tempdir().unwrap();
+
+    let setup_input = "\
+http://localhost:8000/v1
+sk-test-key
+qwen3.5:9b-mlx
+
+y
+n
+";
+    let setup = run_ph(tmp.path(), &["setup"], Some(setup_input));
+    assert!(setup.status.success());
+
+    let hook_payload = r#"{"prompt":"Build pure Rust redb CLI with secret sk-abc1234567890","response":"Built PhStore with BM25","session_id":"e2e-sess-1"}"#;
+    let cwd_str = tmp.path().to_str().unwrap();
+    assert!(run_ph(
+        tmp.path(),
+        &["hook", "claude", "--workdir", cwd_str],
+        Some(hook_payload)
+    )
+    .status
+    .success());
+    // Duplicate payload must be deduplicated via capture_hash
+    assert!(run_ph(
+        tmp.path(),
+        &["hook", "claude", "--workdir", cwd_str],
+        Some(hook_payload)
+    )
+    .status
+    .success());
+
+    let search = run_ph(tmp.path(), &["search", "--all", "--json", "redb"], None);
+    assert!(search.status.success());
+    let hits: Value = serde_json::from_str(&stdout_str(&search)).unwrap();
+    let arr = hits.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert!(arr[0]["prompt"].as_str().unwrap().contains("[REDACTED]"));
+
+    let show = run_ph(tmp.path(), &["show", "1", "--full"], None);
+    assert!(show.status.success());
+    assert!(stdout_str(&show).contains("Built PhStore with BM25"));
+
+    assert!(run_ph(tmp.path(), &["star", "1"], None).status.success());
+    let last = run_ph(tmp.path(), &["last", "--all", "5"], None);
+    assert!(stdout_str(&last).contains("#1"));
+
+    let status = run_ph(tmp.path(), &["status"], None);
+    let st_out = stdout_str(&status);
+    assert!(st_out.contains("interactions") && st_out.contains("1"));
+    assert!(st_out.contains("starred") && st_out.contains("1"));
+
+    // Cleanup with days=0 must preserve starred interaction #1
+    let cleanup = run_ph(tmp.path(), &["cleanup", "--days", "0"], None);
+    assert!(stdout_str(&cleanup).contains("Removed 0"));
+}
+
+#[test]
+fn e2e_import_sessions_timeline_export_wrap_and_vacuum() {
+    let tmp = tempdir().unwrap();
+    let log_path = tmp.path().join("claude.jsonl");
+    fs::write(
+        &log_path,
+        concat!(
+            r#"{"role":"user","content":"Add sessions command","cwd":"/tmp/ph-e2e","sessionId":"sess-99"}"#,
+            "\n",
+            r#"{"role":"assistant","content":"Implemented sessions and export"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let log_str = log_path.to_str().unwrap();
+    let imp1 = run_ph(tmp.path(), &["import", "claude", "--path", log_str], None);
+    assert!(imp1.status.success());
+    assert!(stdout_str(&imp1).contains("inserted=1 duplicates=0"));
+
+    let imp2 = run_ph(tmp.path(), &["import", "claude", "--path", log_str], None);
+    assert!(imp2.status.success());
+    assert!(stdout_str(&imp2).contains("inserted=0 duplicates=1"));
+
+    let sessions = run_ph(tmp.path(), &["sessions", "--all"], None);
+    assert!(stdout_str(&sessions).contains("sess-99"));
+
+    let timeline = run_ph(tmp.path(), &["timeline", "--all"], None);
+    assert!(stdout_str(&timeline).contains("Add sessions command"));
+
+    let export_json = run_ph(tmp.path(), &["export", "--all", "--format", "json"], None);
+    let exported: Value = serde_json::from_str(&stdout_str(&export_json)).unwrap();
+    assert_eq!(exported.as_array().unwrap().len(), 1);
+
+    let wrap = run_ph(tmp.path(), &["wrap", "echo", "hello-e2e"], None);
+    assert!(wrap.status.success());
+    assert!(stdout_str(&wrap).contains("hello-e2e"));
+
+    let vac = run_ph(tmp.path(), &["vacuum"], None);
+    assert!(vac.status.success());
+}
+
+#[test]
+fn e2e_memory_lifecycle_context_and_mcp_stdio() {
+    let tmp = tempdir().unwrap();
+
+    assert!(run_ph(
+        tmp.path(),
+        &[
+            "memory",
+            "add",
+            "--project",
+            "e2eproj",
+            "--kind",
+            "arch",
+            "redb replaces sqlite cleanly"
+        ],
+        None
+    )
+    .status
+    .success());
+
+    assert!(run_ph(
+        tmp.path(),
+        &[
+            "memory",
+            "add",
+            "--project",
+            "e2eproj",
+            "--sensitivity",
+            "sensitive",
+            "top secret token value"
+        ],
+        None
+    )
+    .status
+    .success());
+
+    let ctx = run_ph(
+        tmp.path(),
+        &["context", "--project", "e2eproj", "redb"],
+        None,
+    );
+    let ctx_str = stdout_str(&ctx);
+    assert!(ctx_str.contains("redb replaces sqlite cleanly"));
+    assert!(!ctx_str.contains("top secret token value"));
+
+    let mem_show = run_ph(tmp.path(), &["memory", "show", "1"], None);
+    assert!(stdout_str(&mem_show).contains("redb replaces sqlite cleanly"));
+
+    assert!(run_ph(tmp.path(), &["memory", "forget", "1"], None)
+        .status
+        .success());
+    assert!(run_ph(tmp.path(), &["memory", "restore", "1"], None)
+        .status
+        .success());
+
+    // MCP stdio 5-tool verification
+    let mcp_input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"save_memory","arguments":{"content":"mcp saved fact","project":"e2eproj"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_memories","arguments":{"query":"mcp","project":"e2eproj"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_project_context","arguments":{"project":"e2eproj"}}}"#,
+        "\n"
+    );
+    let mcp = run_ph(tmp.path(), &["mcp"], Some(mcp_input));
+    assert!(mcp.status.success());
+    let mcp_out = stdout_str(&mcp);
+    let lines: Vec<&str> = mcp_out.lines().collect();
+    assert_eq!(lines.len(), 5);
+
+    let list_resp: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 5);
+
+    let ctx_resp: Value = serde_json::from_str(lines[4]).unwrap();
+    assert!(ctx_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("mcp saved fact"));
+
+    assert!(run_ph(tmp.path(), &["memory", "undo", "1"], None)
+        .status
+        .success());
+}
+
+#[test]
+fn e2e_bare_guide_doctor_and_setup_hook_targets() {
+    let tmp = tempdir().unwrap();
+
+    let bare = run_ph(tmp.path(), &[], None);
+    assert!(bare.status.success());
+    assert!(stdout_str(&bare).contains("Quick workflow:"));
+
+    let doctor = run_ph(tmp.path(), &["doctor"], None);
+    assert!(doctor.status.success());
+    let doc_out = stdout_str(&doctor);
+    assert!(doc_out.contains("redb store ok"));
+    assert!(doc_out.contains("sapiens: unconfigured"));
+
+    let setup_all = run_ph(tmp.path(), &["setup", "all"], None);
+    assert!(setup_all.status.success());
+    let all_out = stdout_str(&setup_all);
+    for tool in ["claude", "codex", "gemini", "agy", "opencode"] {
+        assert!(all_out.contains(tool), "missing tool {}", tool);
+    }
+}
+
+#[test]
+fn e2e_search_tool_project_filters_star_toggle_and_export_md_file() {
+    let tmp = tempdir().unwrap();
+
+    let p1 = r#"{"prompt":"Rust cargo build","response":"Compiled","cwd":"/tmp/proj-a","session_id":"sa"}"#;
+    let p2 =
+        r#"{"prompt":"Rust cargo test","response":"Tested","cwd":"/tmp/proj-b","session_id":"sb"}"#;
+    assert!(run_ph(tmp.path(), &["hook", "claude"], Some(p1))
+        .status
+        .success());
+    assert!(run_ph(tmp.path(), &["hook", "codex"], Some(p2))
+        .status
+        .success());
+
+    let by_tool = run_ph(
+        tmp.path(),
+        &["search", "--all", "--tool", "codex", "cargo"],
+        None,
+    );
+    let tool_out = stdout_str(&by_tool);
+    assert!(tool_out.contains("#2"));
+    assert!(!tool_out.contains("#1"));
+
+    let by_proj = run_ph(
+        tmp.path(),
+        &["search", "--project", "proj-a", "cargo"],
+        None,
+    );
+    let proj_out = stdout_str(&by_proj);
+    assert!(proj_out.contains("#1"));
+    assert!(!proj_out.contains("#2"));
+
+    // Toggle star on then off
+    assert!(stdout_str(&run_ph(tmp.path(), &["star", "1"], None)).contains("Starred #1"));
+    assert!(stdout_str(&run_ph(tmp.path(), &["star", "1"], None)).contains("Unstarred #1"));
+
+    let md_path = tmp.path().join("export.md");
+    let exp = run_ph(
+        tmp.path(),
+        &[
+            "export",
+            "--all",
+            "--format",
+            "md",
+            "--out",
+            md_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(exp.status.success());
+    let md_body = fs::read_to_string(&md_path).unwrap();
+    assert!(md_body.contains("# PH Export"));
+    assert!(md_body.contains("Rust cargo build"));
+    assert!(md_body.contains("Rust cargo test"));
+}
+
+#[test]
+fn e2e_sapiens_offline_queues_pending_and_handles_missing_ids() {
+    let tmp = tempdir().unwrap();
+
+    // Point Sapiens to an unused local port so network call fails fast -> pending queue
+    assert!(run_ph(
+        tmp.path(),
+        &["sapiens", "url", "http://127.0.0.1:59999"],
+        None
+    )
+    .status
+    .success());
+
+    let add = run_ph(
+        tmp.path(),
+        &["memory", "add", "--project", "offline", "queued fact"],
+        None,
+    );
+    assert!(add.status.success());
+    assert!(stdout_str(&add).contains("sync=pending"));
+
+    let status = run_ph(tmp.path(), &["status"], None);
+    let st_out = stdout_str(&status);
+    assert!(st_out.contains("pending_sapiens_sync") && st_out.contains("1"));
+
+    let sap_test = run_ph(tmp.path(), &["sapiens", "test"], None);
+    assert!(!sap_test.status.success());
+
+    let missing_show = run_ph(tmp.path(), &["show", "999"], None);
+    assert!(!missing_show.status.success());
+
+    let missing_mem = run_ph(tmp.path(), &["memory", "show", "999"], None);
+    assert!(!missing_mem.status.success());
+}
+
+#[test]
+fn e2e_mcp_errors_notifications_and_interaction_lookup() {
+    let tmp = tempdir().unwrap();
+    let payload =
+        r#"{"prompt":"MCP lookup prompt","response":"MCP lookup response","cwd":"/tmp/mcp-proj"}"#;
+    assert!(run_ph(tmp.path(), &["hook", "claude"], Some(payload))
+        .status
+        .success());
+
+    let mcp_input = concat!(
+        "{invalid json\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":10,"method":"unknown/method","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_interaction","arguments":{"id":1}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"search_history","arguments":{"query":"lookup"}}}"#,
+        "\n"
+    );
+
+    let mcp = run_ph(tmp.path(), &["mcp"], Some(mcp_input));
+    assert!(mcp.status.success());
+    let out = stdout_str(&mcp);
+    let lines: Vec<&str> = out.lines().collect();
+    // Notification produces no output -> 5 responses for 6 input lines
+    assert_eq!(lines.len(), 5);
+
+    let parse_err: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(parse_err["error"]["code"], -32700);
+
+    let method_err: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(method_err["error"]["code"], -32601);
+
+    let tool_err: Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(tool_err["result"]["isError"], true);
+
+    let get_ok: Value = serde_json::from_str(lines[3]).unwrap();
+    assert!(get_ok["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("MCP lookup response"));
+
+    let search_ok: Value = serde_json::from_str(lines[4]).unwrap();
+    assert!(search_ok["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("MCP lookup prompt"));
+}
+
+#[test]
+fn e2e_ph_db_env_override_and_external_wrap() {
+    let tmp = tempdir().unwrap();
+    let custom_db = tmp.path().join("custom-dir/my.redb");
+
+    let mut cmd = Command::new(ph_bin());
+    cmd.args(["echo", "external-wrap-ok"])
+        .env("PH_HOME", tmp.path())
+        .env("PH_DB", &custom_db)
+        .env("NO_COLOR", "1");
+    let out = cmd.output().unwrap();
+    assert!(out.status.success());
+    assert!(stdout_str(&out).contains("external-wrap-ok"));
+    assert!(custom_db.exists());
+}
+
+#[test]
+fn e2e_remote_push_analyze_and_semantic_search_with_mock_servers() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let tmp = tempdir().unwrap();
+
+    // Start combined mock HTTP server handling both OpenAI-compatible AI and Sapiens endpoints
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        // Expect: models, analyze, embed-all, search --semantic, remote status (/live), remote push (propose x2)
+        for _ in 0..7 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"data":[{"id":"mock-model"}]}"#
+                } else if req.starts_with("POST /v1/chat/completions") {
+                    r#"{"choices":[{"message":{"content":"{\"summary\":\"Refactored DB\",\"tags\":[\"db\"],\"memory_candidate\":\"Use redb\"}"}}]}"#
+                } else if req.starts_with("POST /v1/embeddings") {
+                    r#"{"data":[{"embedding":[0.6,0.8]}]}"#
+                } else if req.starts_with("GET /live") {
+                    r#"{"ok":true}"#
+                } else {
+                    r#"{"status":"accepted"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let base_url = format!("http://{}", addr);
+    let ai_url = format!("{}/v1", base_url);
+    assert!(
+        run_ph(tmp.path(), &["config", "set", "endpoint", &ai_url], None)
+            .status
+            .success()
+    );
+    assert!(run_ph(tmp.path(), &["sapiens", "url", &base_url], None)
+        .status
+        .success());
+
+    let payload =
+        r#"{"prompt":"Refactor storage","response":"Moved to redb","cwd":"/tmp/e2e-rem"}"#;
+    assert!(run_ph(tmp.path(), &["hook", "claude"], Some(payload))
+        .status
+        .success());
+    assert!(run_ph(tmp.path(), &["star", "1"], None).status.success());
+
+    let models = run_ph(tmp.path(), &["models"], None);
+    assert!(stdout_str(&models).contains("mock-model"));
+
+    let analyze = run_ph(tmp.path(), &["analyze", "1", "--save"], None);
+    assert!(analyze.status.success());
+    assert!(stdout_str(&analyze).contains("Refactored DB"));
+
+    let emb = run_ph(tmp.path(), &["embed-all", "--all"], None);
+    assert!(stdout_str(&emb).contains("Embedded 1 interactions."));
+
+    let sem = run_ph(
+        tmp.path(),
+        &["search", "--all", "--semantic", "storage"],
+        None,
+    );
+    assert!(stdout_str(&sem).contains("#1"));
+
+    let rem_status = run_ph(tmp.path(), &["remote", "status"], None);
+    assert!(stdout_str(&rem_status).contains("online"));
+    assert!(stdout_str(&rem_status).contains("unsynced_starred_interactions=1"));
+
+    let rem_push = run_ph(tmp.path(), &["remote", "push", "--all"], None);
+    assert!(stdout_str(&rem_push).contains("starred_interactions=1"));
+
+    let _ = handle.join();
+}

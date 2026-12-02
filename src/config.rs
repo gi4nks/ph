@@ -1,0 +1,221 @@
+use owo_colors::OwoColorize;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PhConfig {
+    #[serde(default = "default_endpoint")]
+    pub endpoint: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default)]
+    pub embed_model: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub db_path: Option<String>,
+    #[serde(default)]
+    pub sapiens_enabled: bool,
+    #[serde(default)]
+    pub sapiens_url: Option<String>,
+    #[serde(default)]
+    pub sapiens_scope: Option<String>,
+    #[serde(default)]
+    pub sapiens_token: Option<String>,
+    #[serde(default = "default_true")]
+    pub sapiens_auto_sync: bool,
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
+}
+
+fn default_endpoint() -> String {
+    "http://localhost:11434/v1".to_string()
+}
+
+fn default_model() -> String {
+    "qwen3.5:9b-mlx".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PhConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: default_endpoint(),
+            model: default_model(),
+            embed_model: None,
+            api_key: None,
+            db_path: None,
+            sapiens_enabled: false,
+            sapiens_url: None,
+            sapiens_scope: None,
+            sapiens_token: None,
+            sapiens_auto_sync: true,
+            redact_secrets: true,
+        }
+    }
+}
+
+pub fn ph_home_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("PH_HOME") {
+        if !override_dir.trim().is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".ph");
+    }
+    PathBuf::from(".ph")
+}
+
+pub fn resolve_db_path(cfg: &PhConfig, home: &Path) -> PathBuf {
+    if let Ok(env_db) = std::env::var("PH_DB") {
+        if !env_db.trim().is_empty() {
+            return PathBuf::from(env_db);
+        }
+    }
+    if let Some(p) = &cfg.db_path {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    home.join("ph.redb")
+}
+
+pub fn load_config_from(dir: &Path) -> PhConfig {
+    let path = dir.join("config.json");
+    if !path.exists() {
+        return PhConfig::default();
+    }
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str::<PhConfig>(&raw).unwrap_or_default(),
+        Err(_) => PhConfig::default(),
+    }
+}
+
+pub fn save_config_to(dir: &Path, cfg: &PhConfig) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("Failed to create config dir: {}", e))?;
+    let path = dir.join("config.json");
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("Failed to serialize config: {}", e))?;
+    fs::write(&path, json).map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn resolve_endpoint(cfg: &PhConfig) -> String {
+    let ep = cfg.endpoint.trim();
+    if ep.is_empty() {
+        default_endpoint()
+    } else {
+        ep.trim_end_matches('/').to_string()
+    }
+}
+
+pub fn resolve_sapiens_url(cfg: &PhConfig) -> Option<String> {
+    if !cfg.sapiens_enabled {
+        return None;
+    }
+    std::env::var("PH_SAPIENS_URL")
+        .ok()
+        .or_else(|| std::env::var("SAPIENS_URL").ok())
+        .or_else(|| cfg.sapiens_url.clone())
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn resolve_sapiens_token(cfg: &PhConfig) -> Option<String> {
+    std::env::var("PH_SAPIENS_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("SAPIENS_TOKEN").ok())
+        .or_else(|| cfg.sapiens_token.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn resolve_sapiens_scope(cfg: &PhConfig) -> String {
+    std::env::var("PH_SAPIENS_SCOPE")
+        .ok()
+        .or_else(|| cfg.sapiens_scope.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "personal".to_string())
+}
+
+pub fn print_version(cfg: &PhConfig, home: &Path) {
+    let db_path = resolve_db_path(cfg, home);
+    let sapiens_badge = if !cfg.sapiens_enabled {
+        "sapiens:off".dimmed().to_string()
+    } else if let Some(url) = resolve_sapiens_url(cfg) {
+        format!("sapiens:{}", url).green().to_string()
+    } else {
+        "sapiens:on(no-url)".yellow().to_string()
+    };
+    println!(
+        "{} {}  {}  {}  {}",
+        "ph".cyan().bold(),
+        format!("v{}", env!("CARGO_PKG_VERSION")).dimmed(),
+        format!("{} @ {}", cfg.model, resolve_endpoint(cfg))
+            .bright_white()
+            .bold(),
+        format!("db:{}", db_path.display()).dimmed(),
+        sapiens_badge
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn loads_defaults_and_persists_config() {
+        let tmp = tempdir().unwrap();
+        let mut cfg = load_config_from(tmp.path());
+        assert_eq!(cfg.endpoint, "http://localhost:11434/v1");
+        assert!(cfg.redact_secrets);
+
+        cfg.endpoint = "http://localhost:8000/v1".into();
+        cfg.sapiens_enabled = true;
+        cfg.sapiens_url = Some("http://localhost:8787".into());
+        save_config_to(tmp.path(), &cfg).unwrap();
+
+        let reloaded = load_config_from(tmp.path());
+        assert_eq!(reloaded, cfg);
+        assert_eq!(
+            resolve_sapiens_url(&reloaded).as_deref(),
+            Some("http://localhost:8787")
+        );
+
+        cfg.sapiens_enabled = false;
+        assert_eq!(resolve_sapiens_url(&cfg), None);
+    }
+
+    #[test]
+    fn resolves_endpoint_and_custom_db_path() {
+        let tmp = tempdir().unwrap();
+        let mut cfg = PhConfig {
+            endpoint: "http://localhost:8000/v1/".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_endpoint(&cfg), "http://localhost:8000/v1");
+        assert_eq!(
+            resolve_db_path(&cfg, tmp.path()),
+            tmp.path().join("ph.redb")
+        );
+
+        cfg.db_path = Some("/tmp/custom-ph.redb".into());
+        assert_eq!(
+            resolve_db_path(&cfg, tmp.path()),
+            PathBuf::from("/tmp/custom-ph.redb")
+        );
+    }
+}
