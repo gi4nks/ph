@@ -50,7 +50,7 @@
 - `ph memory search <query> [--project <name>] [--limit <n>]`
 - `ph memory show <id>` / `forget <id>` / `restore <id>` / `undo <id>`
 - `ph memory sync` / `ph memory retry` — Flush pending memory writes to Sapiens.
-- `ph sapiens on | off | url <url> | scope <scope> | token <tok> | test | search <q> | remember <text>`
+- `ph sapiens on | off | url <url> | scope <scope> | token <tok> | test | search <q> | remember <text> | facts [--keys k1,k2] | fact-set <key> <value...> | fact-del <key>`
 - `ph remote status` — Show Sapiens connectivity, pending memories, and unsynced starred interactions.
 - `ph remote push [--project <name>] [--all]` — Push pending memories and unsynced starred interactions to Sapiens.
 - `ph context [query] [--project <name>] [--budget <chars>] [--json]`

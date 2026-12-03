@@ -1,6 +1,14 @@
 use crate::config::{resolve_sapiens_scope, resolve_sapiens_token, resolve_sapiens_url, PhConfig};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CanonicalFactSummary {
+    pub key: String,
+    pub value: String,
+    pub revision: u64,
+}
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -118,6 +126,86 @@ pub async fn propose_memory(
     .await
 }
 
+pub async fn get_canonical_facts(
+    cfg: &PhConfig,
+    keys: Option<&[String]>,
+) -> Result<(Vec<CanonicalFactSummary>, Vec<String>), String> {
+    let scope = resolve_sapiens_scope(cfg);
+    let mut path = format!("/v1/facts/canonical?scope={}", scope);
+    if let Some(k) = keys {
+        if !k.is_empty() {
+            path.push_str(&format!("&keys={}", k.join(",")));
+        }
+    }
+    let val = send_json(cfg, reqwest::Method::GET, &path, None).await?;
+    let mut facts = Vec::new();
+    if let Some(map) = val.get("facts").and_then(|v| v.as_object()) {
+        for (k, entry) in map {
+            let value = entry
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let revision = entry.get("revision").and_then(|v| v.as_u64()).unwrap_or(1);
+            if !value.is_empty() {
+                facts.push(CanonicalFactSummary {
+                    key: k.clone(),
+                    value,
+                    revision,
+                });
+            }
+        }
+        facts.sort_by(|a, b| a.key.cmp(&b.key));
+    }
+    let missing = val
+        .get("missingKeys")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((facts, missing))
+}
+
+pub async fn set_canonical_fact(cfg: &PhConfig, key: &str, value: &str) -> Result<Value, String> {
+    let scope = resolve_sapiens_scope(cfg);
+    send_json(
+        cfg,
+        reqwest::Method::PUT,
+        &format!("/v1/facts/canonical/{}", key.trim()),
+        Some(json!({
+            "scope": scope,
+            "valueText": value.trim(),
+            "alwaysInclude": true,
+        })),
+    )
+    .await
+}
+
+pub async fn delete_canonical_fact(cfg: &PhConfig, key: &str) -> Result<(), String> {
+    let base = resolve_sapiens_url(cfg)
+        .ok_or_else(|| "Sapiens URL not configured (use `ph sapiens url <url>`)".to_string())?;
+    let scope = resolve_sapiens_scope(cfg);
+    let url = format!("{}/v1/facts/canonical/{}?scope={}", base, key.trim(), scope);
+    let mut req = client().delete(&url);
+    if let Some(tok) = resolve_sapiens_token(cfg) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Sapiens request failed: {}", e))?;
+    let status = resp.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        let text = resp.text().await.unwrap_or_default();
+        Err(format!("Sapiens HTTP {}: {}", status.as_u16(), text))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +266,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prop["id"], "prop-1");
+
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn fetches_and_sets_canonical_facts_against_mock_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("PUT /v1/facts/canonical/identity.full_name") {
+                        r#"{"fact":{"factKey":"identity.full_name","valueText":"Gianluca","revision":1}}"#
+                    } else {
+                        r#"{"scope":"personal","groundingPolicy":"strict_verbatim","facts":{"identity.full_name":{"value":"Gianluca","revision":1}},"missingKeys":["identity.timezone"]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let cfg = PhConfig {
+            sapiens_enabled: true,
+            sapiens_url: Some(format!("http://{}", addr)),
+            sapiens_token: Some("tok-1".into()),
+            ..Default::default()
+        };
+
+        let saved = set_canonical_fact(&cfg, "identity.full_name", "Gianluca")
+            .await
+            .unwrap();
+        assert_eq!(saved["fact"]["valueText"], "Gianluca");
+
+        let (facts, missing) = get_canonical_facts(&cfg, None).await.unwrap();
+        assert_eq!(
+            facts,
+            vec![CanonicalFactSummary {
+                key: "identity.full_name".into(),
+                value: "Gianluca".into(),
+                revision: 1
+            }]
+        );
+        assert_eq!(missing, vec!["identity.timezone"]);
 
         let _ = handle.join();
     }

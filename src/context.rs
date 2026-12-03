@@ -6,6 +6,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 pub struct ContextBundle {
     pub project: String,
+    pub canonical_facts: Vec<sapiens::CanonicalFactSummary>,
     pub local_memories: Vec<MemoryRecord>,
     pub sapiens_memories: Vec<String>,
     pub interactions: Vec<Interaction>,
@@ -46,17 +47,33 @@ pub async fn build_project_context(
         store.search_interactions(q, Some(project), None, 6)?
     };
 
-    let sapiens_memories = if resolve_sapiens_url(cfg).is_some() {
+    let (canonical_facts, sapiens_memories) = if resolve_sapiens_url(cfg).is_some() {
         let sap_q = if q.is_empty() { project } else { q };
-        sapiens::search_memories(cfg, sap_q, 5)
+        let (facts, _) = sapiens::get_canonical_facts(cfg, None)
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mems = sapiens::search_memories(cfg, sap_q, 5)
+            .await
+            .unwrap_or_default();
+        (facts, mems)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     let mut out = format!("# Project Context: {}\n", project);
     let mut used = out.len();
+
+    if !canonical_facts.is_empty() && used < budget_chars {
+        out.push_str("\n## Canonical Facts (Sapiens Verified)\n");
+        for f in &canonical_facts {
+            let line = format!("- {} = {} (rev {})\n", f.key, f.value, f.revision);
+            if used + line.len() > budget_chars {
+                break;
+            }
+            used += line.len();
+            out.push_str(&line);
+        }
+    }
 
     if !local_memories.is_empty() && used < budget_chars {
         out.push_str("\n## Local Memories\n");
@@ -101,6 +118,7 @@ pub async fn build_project_context(
 
     Ok(ContextBundle {
         project: project.to_string(),
+        canonical_facts,
         local_memories,
         sapiens_memories,
         interactions,

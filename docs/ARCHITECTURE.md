@@ -24,11 +24,11 @@ Data lives in a single ACID `redb` file (`~/.ph/ph.redb`, overridable via `PH_DB
 ## AI & Retrieval (`src/ai.rs`, `src/context.rs`)
 
 - OpenAI-compatible HTTP client over `reqwest` (`rustls-tls`) for `/models`, `/chat/completions` (`ph analyze`), and `/embeddings` (`ph embed-all`).
-- `ph context` combines non-sensitive local memories, optional Sapiens shared memories, and recent/relevant interactions under a unified `--budget` character ceiling.
+- `ph context` combines verified Sapiens canonical facts (`## Canonical Facts (Sapiens Verified)`), non-sensitive local memories, optional Sapiens shared memories, and recent/relevant interactions under a unified `--budget` character ceiling.
 
 ## Optional Sapiens Remote (`src/sapiens.rs`)
 
-- Instead of running a separate `ph` HTTP server, `ph` optionally connects to an external Sapiens instance (`/live`, `/v1/memories/search`, `/v1/proposals`).
+- Instead of running a separate `ph` HTTP server, `ph` optionally connects to an external Sapiens instance (`/live`, `/v1/facts/canonical`, `/v1/memories/search`, `/v1/proposals`).
 - Failed or offline writes fall back to `hub_sync_status = "pending"` and can be flushed via `ph memory sync` or `ph remote push`.
 
 ## MCP Stdio Server (`src/mcp.rs`)

@@ -277,6 +277,17 @@ enum SapiensCmd {
     Remember {
         text: Vec<String>,
     },
+    Facts {
+        #[arg(long, value_delimiter = ',')]
+        keys: Vec<String>,
+    },
+    FactSet {
+        key: String,
+        value: Vec<String>,
+    },
+    FactDel {
+        key: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -765,6 +776,57 @@ fn main() {
                     let msg = text.join(" ");
                     match rt.block_on(sapiens::propose_memory(&cfg, &msg, None)) {
                         Ok(_) => println!("{} Proposed memory to Sapiens.", "✓".green().bold()),
+                        Err(e) => {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                SapiensCmd::Facts { keys } => {
+                    let key_opt = if keys.is_empty() {
+                        None
+                    } else {
+                        Some(keys.as_slice())
+                    };
+                    match rt.block_on(sapiens::get_canonical_facts(&cfg, key_opt)) {
+                        Ok((facts, missing)) => {
+                            if facts.is_empty() {
+                                println!("{}", "No canonical facts found.".dimmed());
+                            } else {
+                                for f in facts {
+                                    println!(
+                                        "- {} = {} (rev {})",
+                                        f.key.cyan(),
+                                        f.value,
+                                        f.revision
+                                    );
+                                }
+                            }
+                            if !missing.is_empty() {
+                                println!("Missing keys: {}", missing.join(", ").yellow());
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                SapiensCmd::FactSet { key, value } => {
+                    let val = value.join(" ");
+                    match rt.block_on(sapiens::set_canonical_fact(&cfg, &key, &val)) {
+                        Ok(_) => println!("{} Set canonical fact `{}`.", "✓".green().bold(), key),
+                        Err(e) => {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                SapiensCmd::FactDel { key } => {
+                    match rt.block_on(sapiens::delete_canonical_fact(&cfg, &key)) {
+                        Ok(()) => {
+                            println!("{} Deleted canonical fact `{}`.", "✓".green().bold(), key)
+                        }
                         Err(e) => {
                             eprintln!("{}", e.red());
                             std::process::exit(1);
