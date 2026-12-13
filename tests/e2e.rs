@@ -43,14 +43,14 @@ fn e2e_version_config_settings_and_sapiens_toggle() {
 
     assert!(run_ph(
         tmp.path(),
-        &["config", "set", "endpoint", "http://localhost:8000/v1"],
+        &["config", "set", "llm_endpoint", "http://localhost:8000/v1"],
         None
     )
     .status
     .success());
     assert!(run_ph(
         tmp.path(),
-        &["settings", "set", "model", "qwen3.5:9b-mlx"],
+        &["settings", "set", "llm_model", "qwen3.5:9b-mlx"],
         None
     )
     .status
@@ -74,8 +74,8 @@ fn e2e_version_config_settings_and_sapiens_toggle() {
 
     let settings = run_ph(tmp.path(), &["settings"], None);
     let s_out = stdout_str(&settings);
-    assert!(s_out.contains("endpoint:") && s_out.contains("http://localhost:8000/v1"));
-    assert!(s_out.contains("model:") && s_out.contains("qwen3.5:9b-mlx"));
+    assert!(s_out.contains("llm_endpoint:") && s_out.contains("http://localhost:8000/v1"));
+    assert!(s_out.contains("llm_model:") && s_out.contains("qwen3.5:9b-mlx"));
     assert!(s_out.contains("sapiens_enabled:") && s_out.contains("off"));
     assert!(s_out.contains("sapiens_url:") && s_out.contains("http://localhost:8787"));
 }

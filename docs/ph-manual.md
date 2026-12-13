@@ -6,7 +6,7 @@
 - `ph setup <claude|codex|gemini|agy|opencode|all>` — Print hook integration paths.
 - `ph version` — Print version, active model & endpoint, database path, and Sapiens status.
 - `ph config` / `ph settings` — Print resolved configuration.
-- `ph config set <key> <value>` / `ph settings set <key> <value>` — Update `endpoint`, `model`, `embed_model`, `api_key`, `db_path`, `sapiens_enabled`, `sapiens_url`, `sapiens_scope`, `sapiens_token`.
+- `ph config set <key> <value>` / `ph settings set <key> <value>` — Update unified keys (aligned with `lens`): `llm_endpoint` (`endpoint`), `llm_model` (`model`), `llm_embed_model` (`embed_model`), `llm_api_key` (`api_key`), `storage_db_path` (`db_path`), `security_redact_secrets` (`redact_secrets`), `sapiens_enabled`, `sapiens_auto_sync`, `sapiens_url`, `sapiens_scope`, `sapiens_token`.
 
 ### Environment Variables
 
