@@ -1,4 +1,4 @@
-.PHONY: help build dev test lint fmt run install package clean \
+.PHONY: help version build dev test lint fmt run install package clean \
 	release-patch release-minor release-major release-auto
 
 VERSION := $(shell grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
@@ -8,6 +8,7 @@ PKG     := ph-v$(VERSION)-$(OS)-$(ARCH)
 
 help:
 	@echo "PH v$(VERSION) — Available targets:"
+	@echo "  make version        Print current Semantic Version"
 	@echo "  make build          Compile release binary (target/release/ph)"
 	@echo "  make install        Build release binary and install to ~/.cargo/bin/ph"
 	@echo "  make package        Create dist/$(PKG).tar.gz + .sha256"
@@ -20,6 +21,9 @@ help:
 	@echo "  make release-major  Lint + test + SemVer major bump, commit & tag"
 	@echo "  make release-auto   Lint + test + SemVer bump from Conventional Commits"
 	@echo "  make clean          Remove target/ and dist/"
+
+version:
+	@echo "$(VERSION)"
 
 build:
 	cargo build --release

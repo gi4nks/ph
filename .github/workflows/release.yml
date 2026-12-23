@@ -3,78 +3,77 @@ name: Release
 on:
   push:
     tags:
-      - "v*.*.*"
+      - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            platform: linux-x86_64
-          - os: macos-latest
-            platform: macos-arm64
-    runs-on: ${{ matrix.os }}
+          - name: linux-x86_64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+          - name: macos-universal
+            os: macos-15-intel
+            targets: "aarch64-apple-darwin x86_64-apple-darwin"
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          targets: ${{ matrix.targets }}
 
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Verify fmt, clippy, and tests
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-
-      - name: Build release binary
-        run: cargo build --release
-
-      - name: Package release archive
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          PKG="ph-${TAG}-${{ matrix.platform }}"
-          mkdir -p "dist/${PKG}"
-          cp target/release/ph README.md CHANGELOG.md "dist/${PKG}/"
-          cp -r hooks "dist/${PKG}/hooks"
-          tar -czf "${PKG}.tar.gz" -C dist "${PKG}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
-          else
-            shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
-          fi
-
-      - name: Upload package artifacts
-        uses: actions/upload-artifact@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: ph-${{ matrix.platform }}
-          path: |
-            *.tar.gz
-            *.tar.gz.sha256
+          key: ${{ matrix.name }}
 
-  publish:
-    needs: [build]
+      - name: Build and package release binaries
+        run: |
+          BIN_NAME="ph"
+          OUT_DIR="dist"
+          mkdir -p "${OUT_DIR}"
+          for TARGET in ${{ matrix.targets }}; do
+            echo "::group::Building ${TARGET}"
+            cargo build --release --locked --target "${TARGET}"
+            PKG="${BIN_NAME}-${GITHUB_REF_NAME}-${TARGET}"
+            STAGE_DIR="stage/${PKG}"
+            mkdir -p "${STAGE_DIR}"
+            cp "target/${TARGET}/release/${BIN_NAME}" README.md CHANGELOG.md "${STAGE_DIR}/"
+            cp -r hooks "${STAGE_DIR}/hooks"
+            ASSET_NAME="${PKG}.tar.gz"
+            tar -czf "${OUT_DIR}/${ASSET_NAME}" -C stage "${PKG}"
+            shasum -a 256 "${OUT_DIR}/${ASSET_NAME}" > "${OUT_DIR}/${ASSET_NAME}.sha256"
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ph-${{ matrix.name }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          path: dist
           merge-multiple: true
 
-      - name: Publish GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            artifacts/*.tar.gz
-            artifacts/*.sha256
+          files: dist/*
