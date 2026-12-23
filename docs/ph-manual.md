@@ -6,7 +6,7 @@
 - `ph setup <claude|codex|gemini|agy|opencode|all>` — Print hook integration paths.
 - `ph version` — Print version, active model & endpoint, database path, and Sapiens status.
 - `ph config` / `ph settings` — Print resolved configuration.
-- `ph config set <key> <value>` / `ph settings set <key> <value>` — Update `endpoint`, `model`, `embed_model`, `api_key`, `db_path`, `sapiens_enabled`, `sapiens_url`, `sapiens_scope`, `sapiens_token`.
+- `ph config set <key> <value>` / `ph settings set <key> <value>` — Update unified keys (aligned with `lens`): `llm_endpoint` (`endpoint`), `llm_model` (`model`), `llm_embed_model` (`embed_model`), `llm_api_key` (`api_key`), `storage_db_path` (`db_path`), `security_redact_secrets` (`redact_secrets`), `sapiens_enabled`, `sapiens_auto_sync`, `sapiens_url`, `sapiens_scope`, `sapiens_token`.
 
 ### Environment Variables
 
@@ -50,7 +50,7 @@
 - `ph memory search <query> [--project <name>] [--limit <n>]`
 - `ph memory show <id>` / `forget <id>` / `restore <id>` / `undo <id>`
 - `ph memory sync` / `ph memory retry` — Flush pending memory writes to Sapiens.
-- `ph sapiens on | off | url <url> | scope <scope> | token <tok> | test | search <q> | remember <text>`
+- `ph sapiens on | off | url <url> | scope <scope> | token <tok> | test | search <q> | remember <text> | facts [--keys k1,k2] | fact-set <key> <value...> | fact-del <key>`
 - `ph remote status` — Show Sapiens connectivity, pending memories, and unsynced starred interactions.
 - `ph remote push [--project <name>] [--all]` — Push pending memories and unsynced starred interactions to Sapiens.
 - `ph context [query] [--project <name>] [--budget <chars>] [--json]`

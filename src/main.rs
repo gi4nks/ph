@@ -277,6 +277,17 @@ enum SapiensCmd {
     Remember {
         text: Vec<String>,
     },
+    Facts {
+        #[arg(long, value_delimiter = ',')]
+        keys: Vec<String>,
+    },
+    FactSet {
+        key: String,
+        value: Vec<String>,
+    },
+    FactDel {
+        key: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -771,29 +782,116 @@ fn main() {
                         }
                     }
                 }
+                SapiensCmd::Facts { keys } => {
+                    let key_opt = if keys.is_empty() {
+                        None
+                    } else {
+                        Some(keys.as_slice())
+                    };
+                    match rt.block_on(sapiens::get_canonical_facts(&cfg, key_opt)) {
+                        Ok((facts, missing)) => {
+                            if facts.is_empty() {
+                                println!("{}", "No canonical facts found.".dimmed());
+                            } else {
+                                for f in facts {
+                                    println!(
+                                        "- {} = {} (rev {})",
+                                        f.key.cyan(),
+                                        f.value,
+                                        f.revision
+                                    );
+                                }
+                            }
+                            if !missing.is_empty() {
+                                println!("Missing keys: {}", missing.join(", ").yellow());
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                SapiensCmd::FactSet { key, value } => {
+                    let val = value.join(" ");
+                    match rt.block_on(sapiens::set_canonical_fact(&cfg, &key, &val)) {
+                        Ok(_) => println!("{} Set canonical fact `{}`.", "✓".green().bold(), key),
+                        Err(e) => {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                SapiensCmd::FactDel { key } => {
+                    match rt.block_on(sapiens::delete_canonical_fact(&cfg, &key)) {
+                        Ok(()) => {
+                            println!("{} Deleted canonical fact `{}`.", "✓".green().bold(), key)
+                        }
+                        Err(e) => {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
             }
         }
         Commands::Config { action } => match action {
             Some(ConfigCmd::Set { key, value }) => {
                 let val = value.join(" ");
+                let parse_bool = |v: &str| -> Result<bool, String> {
+                    match v.trim().to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" | "yes" => Ok(true),
+                        "off" | "false" | "0" | "no" => Ok(false),
+                        _ => Err(format!("Invalid boolean `{}` (use on|off|true|false)", v)),
+                    }
+                };
                 match key.as_str() {
-                    "endpoint" => cfg.endpoint = val,
-                    "model" => cfg.model = val,
-                    "embed_model" => {
+                    "llm_endpoint" | "endpoint" => {
+                        cfg.endpoint = if val == "unset" || val == "default" {
+                            "http://localhost:11434/v1".to_string()
+                        } else {
+                            val
+                        };
+                    }
+                    "llm_model" | "model" => cfg.model = val,
+                    "llm_embed_model" | "embed_model" => {
                         cfg.embed_model = if val == "unset" || val == "default" {
                             None
                         } else {
                             Some(val)
                         }
                     }
-                    "api_key" => cfg.api_key = if val == "unset" { None } else { Some(val) },
-                    "db_path" => cfg.db_path = if val == "default" { None } else { Some(val) },
-                    "sapiens_enabled" => {
-                        cfg.sapiens_enabled = matches!(
-                            val.to_ascii_lowercase().as_str(),
-                            "on" | "true" | "1" | "yes"
-                        );
+                    "llm_api_key" | "api_key" => {
+                        cfg.api_key = if val == "unset" { None } else { Some(val) }
                     }
+                    "storage_db_path" | "db_path" => {
+                        cfg.db_path = if val == "default" || val == "unset" {
+                            None
+                        } else {
+                            Some(val)
+                        }
+                    }
+                    "security_redact_secrets" | "redact_secrets" => match parse_bool(&val) {
+                        Ok(b) => cfg.redact_secrets = b,
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            std::process::exit(1);
+                        }
+                    },
+                    "sapiens_enabled" => match parse_bool(&val) {
+                        Ok(b) => cfg.sapiens_enabled = b,
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            std::process::exit(1);
+                        }
+                    },
+                    "sapiens_auto_sync" => match parse_bool(&val) {
+                        Ok(b) => cfg.sapiens_auto_sync = b,
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            std::process::exit(1);
+                        }
+                    },
                     "sapiens_url" => {
                         cfg.sapiens_url = if val == "unset" { None } else { Some(val) }
                     }
@@ -802,7 +900,10 @@ fn main() {
                         cfg.sapiens_token = if val == "unset" { None } else { Some(val) }
                     }
                     _ => {
-                        eprintln!("Unknown key `{}`", key);
+                        eprintln!(
+                            "Unknown key `{}`. Valid keys: llm_endpoint, llm_model, llm_embed_model, llm_api_key, storage_db_path, security_redact_secrets, sapiens_enabled, sapiens_auto_sync, sapiens_url, sapiens_scope, sapiens_token",
+                            key
+                        );
                         std::process::exit(1);
                     }
                 }
@@ -825,22 +926,22 @@ fn main() {
                     "OpenAI-Compatible LLM".cyan().bold()
                 );
                 println!(
-                    "  {:<18} {}",
-                    "endpoint:".bold(),
+                    "  {:<25} {}",
+                    "llm_endpoint:".bold(),
                     resolve_endpoint(&cfg).bright_white()
                 );
-                println!("  {:<18} {}", "model:".bold(), cfg.model.bright_white());
+                println!("  {:<25} {}", "llm_model:".bold(), cfg.model.bright_white());
                 println!(
-                    "  {:<18} {}",
-                    "embed_model:".bold(),
+                    "  {:<25} {}",
+                    "llm_embed_model:".bold(),
                     cfg.embed_model
                         .as_deref()
-                        .unwrap_or("(same as model)")
+                        .unwrap_or("(same as llm_model)")
                         .dimmed()
                 );
                 println!(
-                    "  {:<18} {}",
-                    "api_key:".bold(),
+                    "  {:<25} {}",
+                    "llm_api_key:".bold(),
                     if cfg.api_key.is_some() {
                         "saved".green().to_string()
                     } else {
@@ -848,15 +949,19 @@ fn main() {
                     }
                 );
 
-                println!("\n{} {}", "▸".yellow().bold(), "Storage".yellow().bold());
                 println!(
-                    "  {:<18} {}",
-                    "db:".bold(),
+                    "\n{} {}",
+                    "▸".yellow().bold(),
+                    "Storage & Security".yellow().bold()
+                );
+                println!(
+                    "  {:<25} {}",
+                    "storage_db_path:".bold(),
                     resolve_db_path(&cfg, &home).display().to_string().dimmed()
                 );
                 println!(
-                    "  {:<18} {}",
-                    "redact_secrets:".bold(),
+                    "  {:<25} {}",
+                    "security_redact_secrets:".bold(),
                     if cfg.redact_secrets {
                         "on".green().to_string()
                     } else {
@@ -870,7 +975,7 @@ fn main() {
                     "Sapiens Remote".magenta().bold()
                 );
                 println!(
-                    "  {:<18} {}",
+                    "  {:<25} {}",
                     "sapiens_enabled:".bold(),
                     if cfg.sapiens_enabled {
                         "on".green().bold().to_string()
@@ -879,12 +984,21 @@ fn main() {
                     }
                 );
                 println!(
-                    "  {:<18} {}",
+                    "  {:<25} {}",
+                    "sapiens_auto_sync:".bold(),
+                    if cfg.sapiens_auto_sync {
+                        "on".green().to_string()
+                    } else {
+                        "off".yellow().to_string()
+                    }
+                );
+                println!(
+                    "  {:<25} {}",
                     "sapiens_url:".bold(),
                     cfg.sapiens_url.as_deref().unwrap_or("unset").bright_white()
                 );
                 println!(
-                    "  {:<18} {}",
+                    "  {:<25} {}",
                     "sapiens_scope:".bold(),
                     resolve_sapiens_scope(&cfg).dimmed()
                 );

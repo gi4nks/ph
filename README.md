@@ -9,7 +9,7 @@ Pure-Rust, local-first CLI and MCP stdio server for capturing AI coding interact
 - **Backfill & wrapper**: `ph import <tool|all>` imports existing local transcripts; `ph wrap <tool> [args...]` (or `ph <tool> ...`) wraps interactive AI CLIs with inherited TTY stdio.
 - **Full-text & semantic search**: in-DB inverted index with BM25 scoring (`ph search`), plus optional local embeddings (`ph embed-all`) and Reciprocal Rank Fusion (`ph search --semantic`).
 - **LLM analysis & models**: `ph models` and `ph analyze <id> [--save]` work with OpenAI-compatible endpoints (Ollama, OpenRouter, OpenAI, Gemini, or custom URLs).
-- **Optional Sapiens remote hub**: toggleable via `ph sapiens on|off`; supports `ph memory add|sync|retry`, `ph remote push|status` (for curated starred interactions + pending memories), and `ph context`.
+- **Optional Sapiens remote hub**: toggleable via `ph sapiens on|off`; supports `ph sapiens facts|fact-set|fact-del` for deterministic canonical facts, `ph memory add|sync|retry`, `ph remote push|status` (for curated starred interactions + pending memories), and `ph context` (with verified canonical facts first).
 - **MCP stdio server**: `ph mcp` exposes 5 JSON-RPC 2.0 tools (`search_history`, `get_interaction`, `get_project_context`, `search_memories`, `save_memory`).
 
 ## Installation

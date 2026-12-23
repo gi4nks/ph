@@ -1,3 +1,7 @@
+## [2.1.0] (2026-12-03)
+
+* 0d583e8 feat: integrate Sapiens deterministic canonical facts in ph CLI and context
+
 # [2.0.0](https://github.com/gi4nks/ph/compare/v1.11.0...v2.0.0) (2026-12-02)
 
 
