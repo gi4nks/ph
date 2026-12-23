@@ -41,3 +41,6 @@
 - [ADR-0004](docs/adr/0004-mcp-stdio-server.md) — MCP stdio server exposing five JSON-RPC tools (Accepted).
 - [ADR-0005](docs/adr/0005-optional-sapiens-remote.md) — Optional external Sapiens remote with pending-sync fallback (Accepted).
 - [ADR-0006](docs/adr/0006-hook-import-wrap-capture.md) — Hook, import, and wrap capture adapters for AI CLIs (Accepted).
+
+<!-- Local dev environment only — remove or comment out for repositories outside this environment -->
+- To publish an HTML report to PicoT, write `.tmp-report-<topic>.html` in the repo root and run `picot-upload .tmp-report-<topic>.html <topic>` (verifies SHA-256 and deletes the local file).
