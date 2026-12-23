@@ -1,0 +1,46 @@
+project = "ph"
+workflow = "hybrid"
+profile = "local-fast"
+pinned_skills = []
+
+[verify]
+gate = "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test"
+
+[git]
+remote = "origin"
+branch = "main"
+auto_branch = true
+branch_prefix = "flow/"
+auto_commit_step = true
+step_no_verify = true
+merge_strategy = "no-ff"
+
+[deploy]
+cmd = "make install"
+
+[complete]
+steps = [
+    "verify",
+    "archive",
+    "commit",
+    "merge",
+    "push",
+    "deploy",
+]
+
+[context]
+file = "CONTEXT.md"
+adr_dir = "docs/adr"
+max_lines = 100
+max_tokens = 2000
+max_rule_tokens = 400
+
+[context.rules]
+"src/**" = "Pure-Rust single binary (redb + rustls, zero Node/SQLite). Keep code minimal, run cargo fmt and clippy clean (-D warnings)."
+"tests/**" = "Isolate tests in TempDir; never mutate ~/.ph/ph.redb or ~/.ph/config.json."
+
+# Optional execution & planning guardrails (uncomment to override defaults):
+# max_turns_per_step = 25          # Per-step turn cap (default: 25) to avoid runaway retry loops
+# plan_gate_mode = "warn"          # Plan Gate mode: "warn" (default) or "block" on risky combined refactors
+# [verify]
+# error_profile = "auto"           # Diagnostic extractor: "auto" | "generic" | "cargo" | "ts" | "python" | "java"

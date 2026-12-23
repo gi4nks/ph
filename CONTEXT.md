@@ -1,0 +1,46 @@
+# Repository Context
+
+> Keep this file short (under 100 lines). Link detailed rules from `.flow.toml` `[context.rules]`.
+
+## Architecture
+- `ph` is a pure-Rust, local-first CLI + MCP stdio server for capturing AI coding interactions, searching them (BM25 + optional hybrid embeddings), and recalling durable project memory with an optional Sapiens remote sync.
+- Single binary, no C dependencies: persistence is an embedded `redb` store at `~/.ph/ph.redb`; networking uses `reqwest` with `rustls` (no OpenSSL).
+- All capture paths (hook, import, wrap) funnel into one `PhStore::record_interaction` pipeline with SHA-256 dedup and secret redaction.
+- Search lives in the same database: an in-DB inverted token index with hand-rolled BM25, optional per-interaction embeddings, and Reciprocal Rank Fusion for hybrid results.
+- Sapiens remote is strictly optional; failures degrade to local-only operation with a pending-sync queue so nothing is lost.
+
+## Key Modules / Entry Points
+- `src/main.rs` — CLI entry point; subcommands (`setup`, `hook`, `import`, `wrap`, `search`, `show`, `context`, `status`, `doctor`, `memory`, `sapiens`, `remote`, `embed`, `models`, `analyze`, `mcp`) plus an `external_subcommand` fallback for `ph <tool> ...`.
+- `src/db.rs` — `PhStore`: redb schema, `record_interaction`, token index, `search_interactions`/`search_memories`/`search_hybrid`, embeddings, pending-sync state.
+- `src/hook.rs` — hook capture adapter (`run_hook`, `project_name_from_cwd`); reads JSON from stdin or `--prompt`/`--response`/`--cwd` flags.
+- `src/importer.rs` — import/wrap adapters (`import_tool`, `wrap_tool`, `parse_jsonl_turns`, `default_tool_paths`, `ImportStats`).
+- `src/mcp.rs` — MCP stdio server (`run_mcp_stdio`); JSON-RPC 2.0 with 5 tools: `search_history`, `get_interaction`, `get_project_context`, `search_memories`, `save_memory`.
+- `src/context.rs` — `build_project_context`: assembles local memories, Sapiens memories, and recent interactions under a character budget.
+- `src/sapiens.rs` — optional remote client (health, memory search/propose, canonical facts); `src/ai.rs` — LLM calls incl. `fetch_embedding`; `src/config.rs` — config/env resolution; `src/setup.rs` — hook setup wizard.
+
+## Shared Helpers (Reuse First)
+- `PhStore::record_interaction` — the only capture path; always dedup + redact before insert.
+- `search_hybrid` / `search_interactions` / `search_memories` — reuse for any recall feature; do not re-implement ranking.
+- `build_project_context` — reuse for context assembly (CLI `ph context` and MCP `get_project_context`).
+- `resolve_sapiens_url/token/scope` (config) — single source of truth for Sapiens config layering (env > config file).
+- `parse_jsonl_turns` / `default_tool_paths` — reuse for any new transcript importer.
+
+## Domain Invariants
+1. Pure Rust only: no C-linked crates, no external database servers; ship one self-contained binary (ADR-0001).
+2. Local-first: all core capture/recall works offline; network access is optional and never blocks capture (ADR-0002).
+3. Dedup by SHA-256 `capture_hash`; identical content is stored exactly once (ADR-0002).
+4. Secrets are redacted before persistence; redaction guarantees must hold end-to-end, including any sync (ADR-0002).
+5. Sapiens sync failures mark records `pending` (`hub_sync_status` / `synced_to_sapiens`) — never drop data (ADR-0005).
+6. MCP exposes exactly five tools; tool failures return `isError: true` results, not protocol errors (ADR-0004).
+7. Config secrets resolve env-first (`PH_SAPIENS_*`) so credentials need not live on disk (ADR-0005).
+
+## ADR Index (docs/adr/)
+- [ADR-0001](docs/adr/0001-pure-rust-single-binary-redb.md) — Pure-Rust single binary with embedded redb store, no C dependencies (Accepted).
+- [ADR-0002](docs/adr/0002-local-first-capture-dedup-redaction.md) — Local-first capture with SHA-256 dedup and secret redaction (Accepted).
+- [ADR-0003](docs/adr/0003-in-db-bm25-rrf-search.md) — In-DB BM25 inverted index with optional embeddings and RRF hybrid search (Accepted).
+- [ADR-0004](docs/adr/0004-mcp-stdio-server.md) — MCP stdio server exposing five JSON-RPC tools (Accepted).
+- [ADR-0005](docs/adr/0005-optional-sapiens-remote.md) — Optional external Sapiens remote with pending-sync fallback (Accepted).
+- [ADR-0006](docs/adr/0006-hook-import-wrap-capture.md) — Hook, import, and wrap capture adapters for AI CLIs (Accepted).
+
+<!-- Local dev environment only — remove or comment out for repositories outside this environment -->
+- To publish an HTML report to PicoT, write `.tmp-report-<topic>.html` in the repo root and run `picot-upload .tmp-report-<topic>.html <topic>` (verifies SHA-256 and deletes the local file).
