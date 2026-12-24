@@ -1,6 +1,6 @@
 use crate::config::{resolve_sapiens_url, PhConfig};
 use crate::context::build_project_context;
-use crate::db::PhStore;
+use crate::db::{redact_secrets, PhStore};
 use crate::sapiens;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -217,6 +217,11 @@ async fn handle_tool_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Missing `content`".to_string())?;
+            let content = if cfg.redact_secrets {
+                redact_secrets(content)
+            } else {
+                content.to_string()
+            };
             let project = args
                 .get("project")
                 .and_then(|v| v.as_str())
@@ -227,7 +232,7 @@ async fn handle_tool_call(
                 .and_then(|v| v.as_str())
                 .unwrap_or("project");
             let sync_status = if cfg.sapiens_auto_sync && resolve_sapiens_url(cfg).is_some() {
-                match sapiens::propose_memory(cfg, content, Some(scope)).await {
+                match sapiens::propose_memory(cfg, &content, Some(scope)).await {
                     Ok(_) => "synced",
                     Err(_) => "pending",
                 }
@@ -235,7 +240,7 @@ async fn handle_tool_call(
                 "local"
             };
             let rec =
-                store.add_memory(project, scope, kind, "normal", content, None, sync_status)?;
+                store.add_memory(project, scope, kind, "normal", &content, None, sync_status)?;
             serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown MCP tool: {}", other)),
