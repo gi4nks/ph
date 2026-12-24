@@ -1296,6 +1296,107 @@ mod tests {
     }
 
     #[test]
+    fn store_redaction_covers_token_index_and_is_idempotent() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        let secret = "github_pat_11ABCDEFG0123456789abcdef";
+        let bearer_token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0";
+
+        let (id, inserted) = store
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                &format!("token={secret} auth=Bearer {bearer_token}"),
+                "pre-redacted token=[REDACTED] auth=Bearer [REDACTED]",
+                None,
+            )
+            .unwrap();
+        assert!(inserted);
+        let expected_prompt = "token=[REDACTED] auth=Bearer [REDACTED]";
+        let expected_response = "pre-redacted token=[REDACTED] auth=Bearer [REDACTED]";
+        let saved = store.get_interaction(id).unwrap().unwrap();
+        assert_eq!(saved.prompt, expected_prompt);
+        assert_eq!(saved.response, expected_response);
+        assert_eq!(
+            saved.capture_hash,
+            compute_capture_hash("claude", "/tmp/ph", expected_prompt, expected_response)
+        );
+
+        let mem = store
+            .add_memory(
+                "ph",
+                "project",
+                "decision",
+                "normal",
+                &format!("token=[REDACTED] and {secret}"),
+                None,
+                "pending",
+            )
+            .unwrap();
+        assert_eq!(mem.content, "token=[REDACTED] and [REDACTED]");
+
+        let tx = store.db.begin_read().unwrap();
+        let interactions = tx.open_table(INTERACTIONS_TABLE).unwrap();
+        let memories = tx.open_table(MEMORIES_TABLE).unwrap();
+        let index = tx.open_table(TOKEN_INDEX_TABLE).unwrap();
+        let hashes = tx.open_table(HASHES_TABLE).unwrap();
+        for entry in interactions.iter().unwrap() {
+            let (_, v) = entry.unwrap();
+            assert!(!v.value().contains("github_pat_"));
+            assert!(!v.value().contains(bearer_token));
+        }
+        for entry in memories.iter().unwrap() {
+            let (_, v) = entry.unwrap();
+            assert!(!v.value().contains("github_pat_"));
+            assert!(v.value().contains("token=[REDACTED]"));
+        }
+        for entry in index.iter().unwrap() {
+            let (k, _) = entry.unwrap();
+            let tok = k.value();
+            assert!(!tok.contains("github_pat_"), "leaked token {tok}");
+            assert!(!tok.contains(bearer_token), "leaked token {tok}");
+            assert!(tok != "github_pat", "leaked token {tok}");
+        }
+        assert_eq!(
+            hashes
+                .get(saved.capture_hash.as_str())
+                .unwrap()
+                .unwrap()
+                .value(),
+            id
+        );
+        drop((interactions, memories, index, hashes, tx));
+
+        let (id2, inserted2) = store
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                expected_prompt,
+                expected_response,
+                None,
+            )
+            .unwrap();
+        assert!(!inserted2);
+        assert_eq!(id, id2);
+
+        store.set_redact_secrets(false);
+        let unredacted = store
+            .add_memory(
+                "ph",
+                "project",
+                "decision",
+                "normal",
+                &format!("key={secret}"),
+                None,
+                "pending",
+            )
+            .unwrap();
+        assert_eq!(unredacted.content, format!("key={secret}"));
+    }
+
+    #[test]
     fn redaction_preserves_non_secrets_and_boundaries() {
         let ordinary =
             "prefix_akiab short=AKIA1234567890abc token=sk-12 word=xoxb-short bearer Bearer abc";
