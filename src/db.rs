@@ -6,7 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// Bounded exponential backoff with jitter for redb's single-writer file lock.
+const OPEN_RETRY_BUDGET: Duration = Duration::from_secs(5);
+const OPEN_RETRY_BASE_MS: u64 = 10;
+const OPEN_RETRY_MAX_MS: u64 = 250;
 
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const INTERACTIONS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("interactions");
@@ -293,6 +298,22 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+fn is_open_lock_contention(err: &redb::DatabaseError) -> bool {
+    matches!(err, redb::DatabaseError::DatabaseAlreadyOpen)
+        || err.to_string().contains("already open")
+}
+
+fn open_backoff(attempt: u32, seed: &mut u64) -> Duration {
+    let cap = OPEN_RETRY_BASE_MS
+        .saturating_mul(1u64 << attempt.min(5))
+        .min(OPEN_RETRY_MAX_MS);
+    let min = cap / 2;
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    Duration::from_millis(min + *seed % (cap - min + 1))
+}
+
 impl PhStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::open_with_redaction(path, true)
@@ -307,8 +328,20 @@ impl PhStore {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
         }
-        let mut last_err = String::new();
-        for attempt in 0..60 {
+        let started = Instant::now();
+        let mut seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ 0x6a09_e667_f3bc_c909;
+        if seed == 0 {
+            seed = 1;
+        }
+        let mut attempts = 0usize;
+        let mut last_err;
+        loop {
+            attempts += 1;
             match Database::create(path) {
                 Ok(db) => {
                     let tx = db.begin_write().map_err(|e| e.to_string())?;
@@ -333,17 +366,26 @@ impl PhStore {
                 }
                 Err(e) => {
                     last_err = e.to_string();
-                    if last_err.contains("already open") && attempt < 59 {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                        continue;
+                    if !is_open_lock_contention(&e) {
+                        return Err(format!(
+                            "Failed to open redb {}: {}",
+                            path.display(),
+                            last_err
+                        ));
                     }
-                    break;
+                    let delay = open_backoff(attempts as u32 - 1, &mut seed);
+                    if started.elapsed().saturating_add(delay) >= OPEN_RETRY_BUDGET {
+                        break;
+                    }
+                    std::thread::sleep(delay);
                 }
             }
         }
         Err(format!(
-            "Failed to open redb {}: {}",
+            "Failed to open redb {} after {} attempts ({:?}): {}",
             path.display(),
+            attempts,
+            started.elapsed(),
             last_err
         ))
     }
@@ -1440,5 +1482,42 @@ mod tests {
         assert_eq!(store.cleanup_older_than(1, true).unwrap(), 0);
         assert!(store.get_interaction(id3).unwrap().is_some());
         let _ = store.compact().unwrap();
+    }
+
+    #[test]
+    fn open_retries_lock_contention_with_backoff() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("ph.redb");
+        let holder = Database::create(&path).unwrap();
+        assert!(matches!(
+            Database::create(&path),
+            Err(redb::DatabaseError::DatabaseAlreadyOpen)
+        ));
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(holder);
+        });
+        let store = PhStore::open(&path).unwrap();
+        release.join().unwrap();
+
+        let (id, inserted) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "open retry", "ok", None)
+            .unwrap();
+        assert!(inserted);
+        assert!(store.get_interaction(id).unwrap().is_some());
+    }
+
+    #[test]
+    fn open_fails_fast_on_non_contention_errors() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("not_a_file");
+        fs::create_dir(&dir).unwrap();
+        let err = match PhStore::open(&dir) {
+            Ok(_) => panic!("expected open to fail on a directory path"),
+            Err(e) => e,
+        };
+        assert!(err.contains("Failed to open redb"), "{}", err);
+        assert!(!err.contains("after"), "{}", err);
     }
 }

@@ -341,6 +341,40 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+fn ph_debug_enabled() -> bool {
+    std::env::var("PH_DEBUG")
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            !v.is_empty() && v != "0" && v != "false" && v != "no"
+        })
+        .unwrap_or(false)
+}
+
+fn hook_failure(stage: &str, tool: &str, db_path: &std::path::Path, err: &str) -> ! {
+    eprintln!(
+        "{}",
+        format!("ph hook: {} for {} failed: {}", stage, tool, err).red()
+    );
+    if ph_debug_enabled() {
+        eprintln!(
+            "{}",
+            format!(
+                "ph hook debug: stage={} tool={} db={}",
+                stage,
+                tool,
+                db_path.display()
+            )
+            .dimmed()
+        );
+    } else {
+        eprintln!(
+            "{}",
+            "ph hook: set PH_DEBUG=1 for diagnostic details.".dimmed()
+        );
+    }
+    std::process::exit(1);
+}
+
 fn main() {
     let cli = Cli::parse();
     let home = ph_home_dir();
@@ -370,10 +404,7 @@ fn main() {
             let db_path = resolve_db_path(&cfg, &home);
             let store = match PhStore::open_with_config(&db_path, &cfg) {
                 Ok(s) => s,
-                Err(e) => {
-                    eprintln!("{}", e.red());
-                    std::process::exit(1);
-                }
+                Err(e) => hook_failure("open database", &tool, &db_path, &e),
             };
             if let Err(e) = run_hook(
                 &store,
@@ -383,8 +414,7 @@ fn main() {
                 response.as_deref(),
                 hook_cwd.as_deref(),
             ) {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
+                hook_failure("capture interaction", &tool, &db_path, &e);
             }
         }
         Commands::Search {
