@@ -32,7 +32,7 @@
 4. Mandatory redaction at the `PhStore` boundary (`record_interaction` before `compute_capture_hash`, `add_memory` before persistence) plus recursive redaction of outgoing Sapiens JSON bodies; idempotent patterns gated by `PhConfig::redact_secrets` (ADR-0007).
 5. Sapiens sync failures mark records `pending` (`hub_sync_status` / `synced_to_sapiens`) — never drop data (ADR-0005).
 6. MCP exposes exactly five tools (BM25-only `search_history`, formatted-text `get_project_context`, `save_memory` with hardcoded `"normal"` sensitivity); tool failures return `isError: true`, not protocol errors (ADR-0004).
-7. Config secrets resolve env-first (`PH_SAPIENS_URL`/`TOKEN`/`SCOPE`, `PH_API_KEY`) so credentials need not live on disk (ADR-0005).
+7. Credentials resolve env-first (`PH_API_KEY` > `OPENAI_API_KEY` > config; `PH_SAPIENS_URL`/`TOKEN`/`SCOPE`), are never serialized to `config.json` (legacy values load with a warning), and Sapiens URL components are percent-encoded (ADR-0005, ADR-0010).
 
 ## ADR Index (docs/adr/)
 - [ADR-0001](docs/adr/0001-pure-rust-single-binary-redb.md) — Pure-Rust single binary with embedded redb store, no C dependencies (Accepted).
@@ -42,6 +42,7 @@
 - [ADR-0005](docs/adr/0005-optional-sapiens-remote.md) — Optional external Sapiens remote with pending-sync fallback (Accepted).
 - [ADR-0006](docs/adr/0006-hook-import-wrap-capture.md) — Hook, import, and wrap capture adapters for AI CLIs (Accepted).
 - [ADR-0007](docs/adr/0007-mandatory-redaction-and-secret-handling.md) — Mandatory store-boundary redaction, extended secret patterns, idempotency, remote payload defense in depth (Accepted).
+- [ADR-0010](docs/adr/0010-credential-precedence-and-url-safety.md) — Env-first credentials, no secrets on disk, legacy config tolerance, Sapiens URL percent-encoding (Accepted).
 
 <!-- Local dev environment only — remove or comment out for repositories outside this environment -->
 - To publish an HTML report to PicoT, write `.tmp-report-<topic>.html` in the repo root and run `picot-upload .tmp-report-<topic>.html <topic>` (verifies SHA-256 and deletes the local file).

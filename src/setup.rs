@@ -248,6 +248,9 @@ y
         assert!(cfg.sapiens_auto_sync);
 
         let reloaded = load_config_from(tmp.path());
-        assert_eq!(reloaded, cfg);
+        let mut expected = cfg.clone();
+        expected.api_key = None;
+        expected.sapiens_token = None;
+        assert_eq!(reloaded, expected);
     }
 }

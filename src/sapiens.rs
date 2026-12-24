@@ -1,4 +1,7 @@
-use crate::config::{resolve_sapiens_scope, resolve_sapiens_token, resolve_sapiens_url, PhConfig};
+use crate::config::{
+    join_url, percent_encode_path_segment, percent_encode_query_component, resolve_sapiens_scope,
+    resolve_sapiens_token, resolve_sapiens_url, PhConfig,
+};
 use crate::db::redact_secrets;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -21,7 +24,7 @@ fn client() -> reqwest::Client {
 pub async fn health_check(cfg: &PhConfig) -> Result<String, String> {
     let base = resolve_sapiens_url(cfg)
         .ok_or_else(|| "Sapiens URL not configured (use `ph sapiens url <url>`)".to_string())?;
-    let url = format!("{}/live", base);
+    let url = join_url(&base, "/live");
     let resp = client()
         .get(&url)
         .send()
@@ -57,7 +60,7 @@ async fn send_json(
 ) -> Result<Value, String> {
     let base = resolve_sapiens_url(cfg)
         .ok_or_else(|| "Sapiens URL not configured (use `ph sapiens url <url>`)".to_string())?;
-    let url = format!("{}{}", base, path);
+    let url = join_url(&base, path);
     let mut req = client().request(method, &url);
     if let Some(payload) = body {
         let payload = if cfg.redact_secrets {
@@ -154,11 +157,16 @@ pub async fn get_canonical_facts(
     cfg: &PhConfig,
     keys: Option<&[String]>,
 ) -> Result<(Vec<CanonicalFactSummary>, Vec<String>), String> {
-    let scope = resolve_sapiens_scope(cfg);
+    let scope = percent_encode_query_component(&resolve_sapiens_scope(cfg));
     let mut path = format!("/v1/facts/canonical?scope={}", scope);
     if let Some(k) = keys {
         if !k.is_empty() {
-            path.push_str(&format!("&keys={}", k.join(",")));
+            let encoded_keys = k
+                .iter()
+                .map(|key| percent_encode_query_component(key))
+                .collect::<Vec<_>>()
+                .join(",");
+            path.push_str(&format!("&keys={}", encoded_keys));
         }
     }
     let val = send_json(cfg, reqwest::Method::GET, &path, None).await?;
@@ -195,10 +203,11 @@ pub async fn get_canonical_facts(
 
 pub async fn set_canonical_fact(cfg: &PhConfig, key: &str, value: &str) -> Result<Value, String> {
     let scope = resolve_sapiens_scope(cfg);
+    let segment = percent_encode_path_segment(key.trim());
     send_json(
         cfg,
         reqwest::Method::PUT,
-        &format!("/v1/facts/canonical/{}", key.trim()),
+        &format!("/v1/facts/canonical/{}", segment),
         Some(json!({
             "scope": scope,
             "valueText": value.trim(),
@@ -211,8 +220,12 @@ pub async fn set_canonical_fact(cfg: &PhConfig, key: &str, value: &str) -> Resul
 pub async fn delete_canonical_fact(cfg: &PhConfig, key: &str) -> Result<(), String> {
     let base = resolve_sapiens_url(cfg)
         .ok_or_else(|| "Sapiens URL not configured (use `ph sapiens url <url>`)".to_string())?;
-    let scope = resolve_sapiens_scope(cfg);
-    let url = format!("{}/v1/facts/canonical/{}?scope={}", base, key.trim(), scope);
+    let scope = percent_encode_query_component(&resolve_sapiens_scope(cfg));
+    let segment = percent_encode_path_segment(key.trim());
+    let url = join_url(
+        &base,
+        &format!("/v1/facts/canonical/{}?scope={}", segment, scope),
+    );
     let mut req = client().delete(&url);
     if let Some(tok) = resolve_sapiens_token(cfg) {
         req = req.bearer_auth(tok);
@@ -246,16 +259,23 @@ mod tests {
     async fn performs_health_search_and_propose_against_mock_server() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
 
         let handle = std::thread::spawn(move || {
             for _ in 0..3 {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen_srv
+                        .lock()
+                        .unwrap()
+                        .push(req.lines().next().unwrap_or("").to_string());
                     let body = if req.starts_with("GET /live") {
                         r#"{"ok":true}"#
                     } else if req.starts_with("POST /v1/memories/search") {
@@ -292,22 +312,37 @@ mod tests {
         assert_eq!(prop["id"], "prop-1");
 
         let _ = handle.join();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "GET /live HTTP/1.1",
+                "POST /v1/memories/search HTTP/1.1",
+                "POST /v1/proposals HTTP/1.1",
+            ]
+        );
     }
 
     #[tokio::test]
     async fn fetches_and_sets_canonical_facts_against_mock_server() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
 
         let handle = std::thread::spawn(move || {
             for _ in 0..2 {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen_srv
+                        .lock()
+                        .unwrap()
+                        .push(req.lines().next().unwrap_or("").to_string());
                     let body = if req.starts_with("PUT /v1/facts/canonical/identity.full_name") {
                         r#"{"fact":{"factKey":"identity.full_name","valueText":"Gianluca","revision":1}}"#
                     } else {
@@ -347,6 +382,101 @@ mod tests {
         assert_eq!(missing, vec!["identity.timezone"]);
 
         let _ = handle.join();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "PUT /v1/facts/canonical/identity.full_name HTTP/1.1",
+                "GET /v1/facts/canonical?scope=personal HTTP/1.1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn percent_encodes_scope_keys_and_path_segments() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen_srv.lock().unwrap().push(req.to_string());
+                    let body = r#"{"facts":{},"missingKeys":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ENV_LOCK.lock().await;
+        let vars = [
+            "PH_SAPIENS_SCOPE",
+            "PH_SAPIENS_URL",
+            "SAPIENS_URL",
+            "PH_SAPIENS_TOKEN",
+            "SAPIENS_TOKEN",
+        ];
+        let saved: Vec<Option<String>> = vars.iter().map(|n| std::env::var(n).ok()).collect();
+        for name in vars {
+            std::env::remove_var(name);
+        }
+
+        let cfg = PhConfig {
+            sapiens_enabled: true,
+            sapiens_url: Some(format!("http://{}/", addr)),
+            sapiens_scope: Some("work & life/team".into()),
+            sapiens_token: Some("tok-1".into()),
+            ..Default::default()
+        };
+        let keys = vec!["a/b".to_string(), "c&d e".to_string()];
+        let (facts, missing) = get_canonical_facts(&cfg, Some(&keys)).await.unwrap();
+        assert!(facts.is_empty() && missing.is_empty());
+        let _ = set_canonical_fact(&cfg, " identity/name & alias ", "Gianluca")
+            .await
+            .unwrap();
+        delete_canonical_fact(&cfg, "team/alpha & beta")
+            .await
+            .unwrap();
+
+        for (name, value) in vars.iter().zip(saved) {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+        let _ = handle.join();
+
+        let seen = seen.lock().unwrap();
+        let lines: Vec<&str> = seen
+            .iter()
+            .map(|req| req.lines().next().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "GET /v1/facts/canonical?scope=work%20%26%20life%2Fteam&keys=a%2Fb,c%26d%20e HTTP/1.1",
+                "PUT /v1/facts/canonical/identity%2Fname%20%26%20alias HTTP/1.1",
+                "DELETE /v1/facts/canonical/team%2Falpha%20%26%20beta?scope=work%20%26%20life%2Fteam HTTP/1.1",
+            ]
+        );
+        for req in seen.iter() {
+            assert!(req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer tok-1"));
+        }
     }
 
     #[tokio::test]

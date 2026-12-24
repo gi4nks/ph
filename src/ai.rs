@@ -22,16 +22,16 @@ fn client() -> reqwest::Client {
 }
 
 pub fn resolve_api_key(cfg: &PhConfig) -> Option<String> {
-    if let Some(k) = &cfg.api_key {
-        if !k.trim().is_empty() {
-            return Some(k.trim().to_string());
-        }
-    }
     for name in ["PH_API_KEY", "OPENAI_API_KEY"] {
         if let Ok(v) = std::env::var(name) {
             if !v.trim().is_empty() {
                 return Some(v.trim().to_string());
             }
+        }
+    }
+    if let Some(k) = &cfg.api_key {
+        if !k.trim().is_empty() {
+            return Some(k.trim().to_string());
         }
     }
     None
@@ -220,12 +220,37 @@ mod tests {
     }
 
     #[test]
-    fn resolves_api_key_from_config_first() {
+    fn resolves_api_key_from_env_first() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let vars = ["PH_API_KEY", "OPENAI_API_KEY"];
+        let saved: Vec<Option<String>> = vars.iter().map(|n| std::env::var(n).ok()).collect();
+
         let cfg = PhConfig {
             api_key: Some("  cfg-secret-key ".into()),
             ..Default::default()
         };
+
+        for name in vars {
+            std::env::remove_var(name);
+        }
         assert_eq!(resolve_api_key(&cfg).as_deref(), Some("cfg-secret-key"));
+
+        std::env::set_var("OPENAI_API_KEY", "  openai-env-key ");
+        assert_eq!(resolve_api_key(&cfg).as_deref(), Some("openai-env-key"));
+
+        std::env::set_var("PH_API_KEY", "  ph-env-key ");
+        assert_eq!(resolve_api_key(&cfg).as_deref(), Some("ph-env-key"));
+
+        std::env::set_var("PH_API_KEY", "   ");
+        assert_eq!(resolve_api_key(&cfg).as_deref(), Some("openai-env-key"));
+
+        for (name, value) in vars.iter().zip(saved) {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
     }
 
     #[tokio::test]

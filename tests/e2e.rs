@@ -10,12 +10,21 @@ fn ph_bin() -> &'static str {
 }
 
 fn run_ph(home: &Path, args: &[&str], stdin_data: Option<&str>) -> Output {
+    run_ph_with_env(home, args, stdin_data, &[])
+}
+
+fn run_ph_with_env(
+    home: &Path,
+    args: &[&str],
+    stdin_data: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> Output {
     let mut cmd = Command::new(ph_bin());
-    cmd.args(args)
-        .env("PH_HOME", home)
-        .env("NO_COLOR", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args).env("PH_HOME", home).env("NO_COLOR", "1");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -661,9 +670,7 @@ fn e2e_remote_push_analyze_and_semantic_search_with_mock_servers() {
         .status
         .success());
     let sap_token = "sapiens-bearer-token-e2e";
-    assert!(run_ph(tmp.path(), &["sapiens", "token", sap_token], None)
-        .status
-        .success());
+    let env_auth = [("PH_SAPIENS_TOKEN", sap_token)];
 
     let hook_secret = "sk-proj-e2eRemotePushSecret1234567890";
     let payload = format!(
@@ -685,10 +692,11 @@ fn e2e_remote_push_analyze_and_semantic_search_with_mock_servers() {
         .success());
     let mem_secret = "ghp_e2eRemotePendingMemorySecret123";
     let mem_text = format!("pending memory uses {}", mem_secret);
-    let add = run_ph(
+    let add = run_ph_with_env(
         tmp.path(),
         &["memory", "add", "--project", "e2e-rem", &mem_text],
         None,
+        &env_auth,
     );
     assert!(add.status.success());
     assert!(stdout_str(&add).contains("sync=pending"));
@@ -699,7 +707,7 @@ fn e2e_remote_push_analyze_and_semantic_search_with_mock_servers() {
     let models = run_ph(tmp.path(), &["models"], None);
     assert!(stdout_str(&models).contains("mock-model"));
 
-    let analyze = run_ph(tmp.path(), &["analyze", "1", "--save"], None);
+    let analyze = run_ph_with_env(tmp.path(), &["analyze", "1", "--save"], None, &env_auth);
     assert!(analyze.status.success());
     assert!(stdout_str(&analyze).contains("Refactored DB"));
 
@@ -717,7 +725,7 @@ fn e2e_remote_push_analyze_and_semantic_search_with_mock_servers() {
     assert!(stdout_str(&rem_status).contains("online"));
     assert!(stdout_str(&rem_status).contains("unsynced_starred_interactions=1"));
 
-    let rem_push = run_ph(tmp.path(), &["remote", "push", "--all"], None);
+    let rem_push = run_ph_with_env(tmp.path(), &["remote", "push", "--all"], None, &env_auth);
     assert!(stdout_str(&rem_push).contains("memories=1"));
     assert!(stdout_str(&rem_push).contains("starred_interactions=1"));
 
