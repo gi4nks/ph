@@ -175,6 +175,48 @@ pub fn resolve_sapiens_scope(cfg: &PhConfig) -> String {
         .unwrap_or_else(|| "personal".to_string())
 }
 
+fn hex_digit(nibble: u8) -> char {
+    if nibble < 10 {
+        (b'0' + nibble) as char
+    } else {
+        (b'A' + nibble - 10) as char
+    }
+}
+
+/// Encode every byte outside the RFC 3986 unreserved set as `%XX`.
+/// Strict encoding keeps spaces, slashes, `&`, `?`, `#` and commas from
+/// changing URL structure, with no external dependency.
+fn percent_encode_unreserved(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push('%');
+            encoded.push(hex_digit(b >> 4));
+            encoded.push(hex_digit(b & 0x0f));
+        }
+    }
+    encoded
+}
+
+pub fn percent_encode_query_component(input: &str) -> String {
+    percent_encode_unreserved(input)
+}
+
+pub fn percent_encode_path_segment(input: &str) -> String {
+    percent_encode_unreserved(input)
+}
+
+pub fn join_url(base: &str, path: &str) -> String {
+    let suffix = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{}", path)
+    };
+    format!("{}{}", base.trim_end_matches('/'), suffix)
+}
+
 pub fn print_version(cfg: &PhConfig, home: &Path) {
     let db_path = resolve_db_path(cfg, home);
     let sapiens_badge = if !cfg.sapiens_enabled {
@@ -286,5 +328,45 @@ mod tests {
         assert_eq!(reloaded.api_key, None);
         assert_eq!(reloaded.sapiens_token, None);
         assert_eq!(reloaded.endpoint, "http://localhost:8000/v1");
+    }
+
+    #[test]
+    fn percent_encodes_query_components_and_path_segments() {
+        assert_eq!(
+            percent_encode_query_component("work & life/team"),
+            "work%20%26%20life%2Fteam"
+        );
+        assert_eq!(
+            percent_encode_path_segment("identity/full name&alias"),
+            "identity%2Ffull%20name%26alias"
+        );
+        assert_eq!(
+            percent_encode_query_component("a,b?c#d=+~._-"),
+            "a%2Cb%3Fc%23d%3D%2B~._-"
+        );
+        assert_eq!(
+            percent_encode_path_segment("identity.full_name"),
+            "identity.full_name"
+        );
+        assert_eq!(percent_encode_query_component("café"), "caf%C3%A9");
+    }
+
+    #[test]
+    fn joins_sapiens_base_and_path_without_duplicate_slashes() {
+        assert_eq!(
+            join_url(
+                "http://localhost:8787/",
+                "/v1/facts/canonical?scope=personal"
+            ),
+            "http://localhost:8787/v1/facts/canonical?scope=personal"
+        );
+        assert_eq!(
+            join_url("http://localhost:8787///", "v1/live"),
+            "http://localhost:8787/v1/live"
+        );
+        assert_eq!(
+            join_url("http://localhost:8787/api", "/live"),
+            "http://localhost:8787/api/live"
+        );
     }
 }
