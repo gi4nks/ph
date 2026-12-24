@@ -60,27 +60,70 @@ failure handling explicit rather than silent:
      is non-zero; `PH_DEBUG` diagnostics are gated by `ph_debug_enabled`
      (false for unset, `0`, `false`, `no`).
 
+5. **Denormalized JSON postings, single-pass writes, and index GC** (`src/db.rs`):
+   - `TOKEN_INDEX_TABLE` maps a token to a JSON array of interaction IDs. To
+     avoid O(tokens²) full-list re-reads and re-serializations on ingest,
+     `record_interaction` computes the distinct tokens for the redacted record
+     and applies all postings in one read/modify/write pass per token (batched
+     before committing the write transaction).
+   - `cleanup_older_than` performs index garbage collection in the same pass as
+     deletion: it removes deleted interaction IDs from `TOKEN_INDEX_TABLE`
+     (rewriting each affected posting list once) and from `EMBEDDINGS_TABLE`,
+     so no orphan postings or embeddings remain.
+6. **Explicit paging policy** (`src/db.rs`, `src/mcp.rs`, `src/main.rs`):
+   - Hidden 1000/2000 result caps are removed from paginated paths. Paged
+     queries (`list_recent_page`, `list_memories_page`, `search_memories_page`,
+     `pending_memories_page`, `list_sessions_page`) scan all matching rows once
+     and slice by explicit `offset`/`limit`, returning `Page<T>` with `items`,
+     `total_scanned`, `truncated`, and `next_offset`.
+   - CLI commands (`ph memory list`, `ph memory search`, `ph sessions`,
+     `ph export`) accept `--limit`/`--offset`; MCP `search_memories` accepts an
+     optional `offset` and reports truncation metadata. When `truncated` is
+     true, callers emit an explicit stderr notice so partial results are never
+     mistaken for exhaustive ones.
+
 ## Consequences
 - Positive: concurrent hook bursts wait briefly instead of failing immediately,
   and lock contention is bounded so the host CLI cannot hang.
 - Positive: capture loss, sync failures, and their root causes are durable and
   inspectable via `ph status` and `PH_DEBUG`, preserving ADR-0002/ADR-0005
   local-first durability without dropping data.
+- Positive: batched postings and cleanup GC keep the inverted index consistent
+  and avoid repeated full posting-list rewrites; explicit paging removes
+  silent truncation of large histories without breaking legacy callers.
 - Negative: the 5-second open budget and 3-attempt remote retry add bounded
   latency on persistent contention or repeated 5xx responses; detached hooks
   still cannot guarantee delivery if the process is killed before commit.
+- Negative: paged queries scan all matching rows in one pass, so cost grows
+  with total corpus size even for small pages; postings are stored as denormalized
+  JSON arrays and rewritten as a whole, which favors local-first scale (thousands
+  to low hundreds of thousands of interactions) over very large deployments.
 - Neutral: single-writer `redb` remains the scalability ceiling for very high
   write concurrency; horizontal scaling would require a different storage
   architecture and is out of scope for this local-first tool.
+
+## Scale limits
+- Storage/ingest: bounded by `redb` single-writer throughput and the 5-second
+  open retry budget; one batched posting write per distinct token per record.
+- Search/paging: one full scan of matching rows per paged query; explicit
+  `limit`/`offset` and `truncated`/`next_offset` make result bounds visible.
+- Remote: 10 s HTTP timeout, up to 3 retries on 5xx/timeouts; sync failures
+  remain durable as pending records with counters in `META_TABLE`.
 
 ## Scope/Files (decision → code symbols)
 - `src/db.rs` — `OPEN_RETRY_BUDGET`, `OPEN_RETRY_BASE_MS`, `OPEN_RETRY_MAX_MS`,
   `is_open_lock_contention`, `open_backoff`, `PhStore::open_with_redaction`,
   `META_TABLE`, `COUNTER_DROPPED_CAPTURES`, `COUNTER_SYNC_FAILURES`,
   `increment_meta_counter`, `record_dropped_capture`, `record_sync_failure`,
-  `DbStats`, `PhStore::stats`; unit tests in `db::tests`.
+  `DbStats`, `PhStore::stats`, `Page<T>`, `page_from_all`, `list_recent_page`,
+  `list_memories_page`, `search_memories_page`, `pending_memories_page`,
+  `list_sessions_page`, `record_interaction` token batching, `cleanup_older_than`
+  index GC; unit tests in `db::tests`.
 - `src/main.rs` — `ph_debug_enabled`, `debug_diag`, `record_sync_failure`,
-  `hook_failure`, `Commands::Status` counter output, pending-sync error handling.
+  `hook_failure`, `Commands::Status` counter output, pending-sync error handling,
+  `--limit`/`--offset` paging and truncation notices.
+- `src/mcp.rs` — `search_memories` `offset` argument and truncation metadata;
+  five-tool schema and `isError: true` failure behavior unchanged.
 - `src/sapiens.rs` — `SAPIENS_RETRY_ATTEMPTS`, `SAPIENS_RETRY_BASE_MS`,
   `client`, `send_with_retry`, `send_json`, `health_check`; unit tests in `sapiens::tests`.
 - `hooks/claude/ph-hook.sh`, `hooks/codex/ph-hook.sh`, `hooks/gemini/ph-hook.sh`,

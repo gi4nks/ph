@@ -155,6 +155,10 @@ enum Commands {
     Sessions {
         #[arg(default_value_t = 15)]
         limit: usize,
+        #[arg(long = "limit", value_name = "LIMIT")]
+        explicit_limit: Option<usize>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         #[arg(long)]
         project: Option<String>,
         #[arg(long)]
@@ -173,6 +177,10 @@ enum Commands {
     Export {
         #[arg(long, default_value = "md")]
         format: String,
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         #[arg(long)]
         project: Option<String>,
         #[arg(long)]
@@ -223,6 +231,8 @@ enum MemoryCmd {
         all: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     Search {
         query: Vec<String>,
@@ -230,6 +240,8 @@ enum MemoryCmd {
         project: Option<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     Forget {
         id: u64,
@@ -338,6 +350,21 @@ fn truncate(s: &str, max: usize) -> String {
         format!("{}...", head)
     } else {
         head
+    }
+}
+
+fn print_truncation_notice<T>(page: &db::Page<T>) {
+    if let Some(next) = page.next_offset {
+        eprintln!(
+            "{}",
+            format!(
+                "Truncated: showing {} of {} results; use --offset {} for the next page.",
+                page.items.len(),
+                page.total_scanned,
+                next
+            )
+            .yellow()
+        );
     }
 }
 
@@ -689,13 +716,21 @@ fn main() {
                     project,
                     all,
                     limit,
+                    offset,
                 } => {
                     let proj = if all {
                         None
                     } else {
                         Some(project.as_deref().unwrap_or(&current_project))
                     };
-                    for m in store.list_memories(proj, false, limit).unwrap_or_default() {
+                    let page = store
+                        .list_memories_page(proj, false, offset, limit)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        });
+                    print_truncation_notice(&page);
+                    for m in page.items {
                         println!(
                             "{} [{}·{}] {}",
                             format!("#{}", m.id).cyan().bold(),
@@ -709,12 +744,17 @@ fn main() {
                     query,
                     project,
                     limit,
+                    offset,
                 } => {
                     let q = query.join(" ");
-                    for m in store
-                        .search_memories(&q, project.as_deref(), limit)
-                        .unwrap_or_default()
-                    {
+                    let page = store
+                        .search_memories_page(&q, project.as_deref(), offset, limit)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        });
+                    print_truncation_notice(&page);
+                    for m in page.items {
                         println!(
                             "{} [{}] {}",
                             format!("#{}", m.id).cyan().bold(),
@@ -756,7 +796,13 @@ fn main() {
                         eprintln!("Sapiens URL not configured.");
                         std::process::exit(1);
                     }
-                    let pending = store.pending_memories().unwrap_or_default();
+                    let pending = store
+                        .pending_memories_page(0, usize::MAX)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        })
+                        .items;
                     let mut synced = 0usize;
                     for m in pending {
                         match rt.block_on(sapiens::propose_memory(&cfg, &m.content, Some(&m.scope)))
@@ -1210,7 +1256,14 @@ fn main() {
                         Some(project.as_deref().unwrap_or(&current_project))
                     };
                     let mut pushed_memories = 0usize;
-                    for m in store.pending_memories().unwrap_or_default() {
+                    let pending = store
+                        .pending_memories_page(0, usize::MAX)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        })
+                        .items;
+                    for m in pending {
                         if let Some(p) = proj {
                             if m.project != p {
                                 continue;
@@ -1445,6 +1498,8 @@ fn main() {
         }
         Commands::Sessions {
             limit,
+            explicit_limit,
+            offset,
             project,
             all,
         } => {
@@ -1458,12 +1513,18 @@ fn main() {
             } else {
                 Some(project.as_deref().unwrap_or(&current_project))
             };
-            let sessions = store.list_sessions(limit, proj).unwrap_or_default();
-            if sessions.is_empty() {
+            let page = store
+                .list_sessions_page(proj, offset, explicit_limit.unwrap_or(limit))
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
+            print_truncation_notice(&page);
+            if page.items.is_empty() {
                 println!("{}", "No sessions found.".dimmed());
                 return;
             }
-            for s in sessions {
+            for s in page.items {
                 println!(
                     "{} [{} · {} turns] {} {}",
                     s.session_id.cyan().bold(),
@@ -1506,6 +1567,8 @@ fn main() {
         }
         Commands::Export {
             format,
+            limit,
+            offset,
             project,
             all,
             out,
@@ -1520,7 +1583,14 @@ fn main() {
             } else {
                 Some(project.as_deref().unwrap_or(&current_project))
             };
-            let items = store.list_recent(1000, proj, None).unwrap_or_default();
+            let page = store
+                .list_recent_page(proj, None, offset, limit)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
+            print_truncation_notice(&page);
+            let items = page.items;
             let rendered = if format.eq_ignore_ascii_case("json") {
                 serde_json::to_string_pretty(&items).unwrap_or_default()
             } else {

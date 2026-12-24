@@ -107,7 +107,8 @@ pub async fn run_mcp_stdio(
                                 "properties": {
                                     "query": { "type": "string" },
                                     "project": { "type": "string" },
-                                    "limit": { "type": "integer" }
+                                    "limit": { "type": "integer" },
+                                    "offset": { "type": "integer" }
                                 },
                                 "required": ["query"]
                             }
@@ -207,8 +208,15 @@ async fn handle_tool_call(
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let project = args.get("project").and_then(|v| v.as_str());
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-            let hits = store.search_memories(query, project, limit)?;
-            serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let page = store.search_memories_page(query, project, offset, limit)?;
+            let payload = json!({
+                "items": page.items,
+                "total_scanned": page.total_scanned,
+                "truncated": page.truncated,
+                "next_offset": page.next_offset,
+            });
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
         }
         "save_memory" => {
             let content = args

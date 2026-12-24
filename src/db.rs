@@ -52,6 +52,34 @@ pub struct MemoryRecord {
     pub created_at: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub total_scanned: usize,
+    pub truncated: bool,
+    pub next_offset: Option<usize>,
+}
+
+fn page_from_all<T>(mut all: Vec<T>, offset: usize, limit: usize) -> Page<T> {
+    let total_scanned = all.len();
+    let items = if offset >= total_scanned {
+        Vec::new()
+    } else {
+        all.drain(offset..).take(limit).collect()
+    };
+    let next_offset = if limit > 0 && offset + items.len() < total_scanned {
+        Some(offset + items.len())
+    } else {
+        None
+    };
+    Page {
+        items,
+        total_scanned,
+        truncated: next_offset.is_some(),
+        next_offset,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionSummary {
     pub session_id: String,
@@ -477,14 +505,24 @@ impl PhStore {
                 tokenize(&format!("{} {} {} {}", project, tool, prompt, response))
                     .into_iter()
                     .collect();
-            for tok in unique_tokens {
-                let mut ids: Vec<u64> = match index.get(tok.as_str()).map_err(|e| e.to_string())? {
-                    Some(v) => serde_json::from_str(v.value()).unwrap_or_default(),
-                    None => Vec::new(),
-                };
+            // Stage all affected postings in a single read pass, then write each
+            // postings list once instead of re-reading/re-serializing per token.
+            let mut postings: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+            for entry in index.iter().map_err(|e| e.to_string())? {
+                let (k, v) = entry.map_err(|e| e.to_string())?;
+                if !unique_tokens.contains(k.value()) {
+                    continue;
+                }
+                let mut ids: Vec<u64> = serde_json::from_str(v.value()).unwrap_or_default();
                 if ids.last().copied() != Some(next_id) {
                     ids.push(next_id);
                 }
+                postings.insert(k.value().to_string(), ids);
+            }
+            for tok in &unique_tokens {
+                postings.entry(tok.clone()).or_insert_with(|| vec![next_id]);
+            }
+            for (tok, ids) in postings {
                 let encoded = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
                 index
                     .insert(tok.as_str(), encoded.as_str())
@@ -513,11 +551,23 @@ impl PhStore {
         project_filter: Option<&str>,
         tool_filter: Option<&str>,
     ) -> Result<Vec<Interaction>, String> {
+        Ok(self
+            .list_recent_page(project_filter, tool_filter, 0, limit)?
+            .items)
+    }
+
+    pub fn list_recent_page(
+        &self,
+        project_filter: Option<&str>,
+        tool_filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<Interaction>, String> {
         let tx = self.db.begin_read().map_err(|e| e.to_string())?;
         let table = tx
             .open_table(INTERACTIONS_TABLE)
             .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let mut matches = Vec::new();
         for entry in table.iter().map_err(|e| e.to_string())?.rev() {
             let (_, val) = entry.map_err(|e| e.to_string())?;
             if let Ok(item) = serde_json::from_str::<Interaction>(val.value()) {
@@ -531,13 +581,10 @@ impl PhStore {
                         continue;
                     }
                 }
-                out.push(item);
-                if out.len() >= limit {
-                    break;
-                }
+                matches.push(item);
             }
         }
-        Ok(out)
+        Ok(page_from_all(matches, offset, limit))
     }
 
     pub fn search_interactions(
@@ -656,17 +703,61 @@ impl PhStore {
                 }
             }
         }
-        if dry_run {
+        if dry_run || victims.is_empty() {
             return Ok(victims.len());
         }
+        let victim_ids: BTreeSet<u64> = victims.iter().map(|(id, _)| *id).collect();
+        let mut index_updates: Vec<(String, Option<String>)> = Vec::new();
         {
             let mut table = tx
                 .open_table(INTERACTIONS_TABLE)
                 .map_err(|e| e.to_string())?;
             let mut hashes = tx.open_table(HASHES_TABLE).map_err(|e| e.to_string())?;
+            let index = tx
+                .open_table(TOKEN_INDEX_TABLE)
+                .map_err(|e| e.to_string())?;
+            for entry in index.iter().map_err(|e| e.to_string())? {
+                let (k, v) = entry.map_err(|e| e.to_string())?;
+                let Ok(mut ids) = serde_json::from_str::<Vec<u64>>(v.value()) else {
+                    continue;
+                };
+                let before = ids.len();
+                ids.retain(|id| !victim_ids.contains(id));
+                if ids.len() != before {
+                    let encoded = if ids.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(&ids).map_err(|e| e.to_string())?)
+                    };
+                    index_updates.push((k.value().to_string(), encoded));
+                }
+            }
+            drop(index);
             for (id, hash) in &victims {
                 table.remove(*id).map_err(|e| e.to_string())?;
                 hashes.remove(hash.as_str()).map_err(|e| e.to_string())?;
+            }
+            drop((table, hashes));
+        }
+        {
+            let mut index = tx
+                .open_table(TOKEN_INDEX_TABLE)
+                .map_err(|e| e.to_string())?;
+            for (tok, encoded) in index_updates {
+                match encoded {
+                    Some(encoded) => {
+                        index
+                            .insert(tok.as_str(), encoded.as_str())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    None => {
+                        index.remove(tok.as_str()).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            let mut embeddings = tx.open_table(EMBEDDINGS_TABLE).map_err(|e| e.to_string())?;
+            for id in &victim_ids {
+                embeddings.remove(*id).map_err(|e| e.to_string())?;
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -725,9 +816,21 @@ impl PhStore {
         include_forgotten: bool,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, String> {
+        Ok(self
+            .list_memories_page(project_filter, include_forgotten, 0, limit)?
+            .items)
+    }
+
+    pub fn list_memories_page(
+        &self,
+        project_filter: Option<&str>,
+        include_forgotten: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<MemoryRecord>, String> {
         let tx = self.db.begin_read().map_err(|e| e.to_string())?;
         let table = tx.open_table(MEMORIES_TABLE).map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let mut matches = Vec::new();
         for entry in table.iter().map_err(|e| e.to_string())?.rev() {
             let (_, val) = entry.map_err(|e| e.to_string())?;
             if let Ok(rec) = serde_json::from_str::<MemoryRecord>(val.value()) {
@@ -739,13 +842,10 @@ impl PhStore {
                         continue;
                     }
                 }
-                out.push(rec);
-                if out.len() >= limit {
-                    break;
-                }
+                matches.push(rec);
             }
         }
-        Ok(out)
+        Ok(page_from_all(matches, offset, limit))
     }
 
     pub fn search_memories(
@@ -754,10 +854,27 @@ impl PhStore {
         project_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, String> {
+        Ok(self
+            .search_memories_page(query, project_filter, 0, 1000)?
+            .items
+            .into_iter()
+            .take(limit)
+            .collect())
+    }
+
+    pub fn search_memories_page(
+        &self,
+        query: &str,
+        project_filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<MemoryRecord>, String> {
         let q_tokens = tokenize(query);
-        let all = self.list_memories(project_filter, false, 1000)?;
+        let all = self
+            .list_memories_page(project_filter, false, 0, usize::MAX)?
+            .items;
         if q_tokens.is_empty() {
-            return Ok(all.into_iter().take(limit).collect());
+            return Ok(page_from_all(all, offset, limit));
         }
         let mut scored: Vec<(usize, MemoryRecord)> = all
             .into_iter()
@@ -772,7 +889,11 @@ impl PhStore {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
-        Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
+        Ok(page_from_all(
+            scored.into_iter().map(|(_, m)| m).collect(),
+            offset,
+            limit,
+        ))
     }
 
     pub fn set_memory_forgotten(&self, id: u64, forgotten: bool) -> Result<bool, String> {
@@ -814,11 +935,26 @@ impl PhStore {
     }
 
     pub fn pending_memories(&self) -> Result<Vec<MemoryRecord>, String> {
-        let all = self.list_memories(None, false, 1000)?;
-        Ok(all
-            .into_iter()
-            .filter(|m| m.hub_sync_status == "pending")
-            .collect())
+        Ok(self.pending_memories_page(0, 1000)?.items)
+    }
+
+    pub fn pending_memories_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<MemoryRecord>, String> {
+        let tx = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = tx.open_table(MEMORIES_TABLE).map_err(|e| e.to_string())?;
+        let mut pending = Vec::new();
+        for entry in table.iter().map_err(|e| e.to_string())?.rev() {
+            let (_, val) = entry.map_err(|e| e.to_string())?;
+            if let Ok(rec) = serde_json::from_str::<MemoryRecord>(val.value()) {
+                if !rec.forgotten && rec.hub_sync_status == "pending" {
+                    pending.push(rec);
+                }
+            }
+        }
+        Ok(page_from_all(pending, offset, limit))
     }
 
     pub fn get_memory(&self, id: u64) -> Result<Option<MemoryRecord>, String> {
@@ -939,33 +1075,63 @@ impl PhStore {
         limit: usize,
         project_filter: Option<&str>,
     ) -> Result<Vec<SessionSummary>, String> {
-        let all = self.list_recent(2000, project_filter, None)?;
-        let mut map: HashMap<String, SessionSummary> = HashMap::new();
+        Ok(self
+            .list_sessions_page(project_filter, 0, 2000)?
+            .items
+            .into_iter()
+            .take(limit)
+            .collect())
+    }
+
+    pub fn list_sessions_page(
+        &self,
+        project_filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<SessionSummary>, String> {
+        let all = self
+            .list_recent_page(project_filter, None, 0, usize::MAX)?
+            .items;
+        let mut map: HashMap<String, (u64, SessionSummary)> = HashMap::new();
         for it in all {
             let sid = it
                 .session_id
                 .clone()
                 .unwrap_or_else(|| format!("unsessioned-{}", it.id));
+            let newest_id = it.id;
             map.entry(sid.clone())
-                .and_modify(|s| {
+                .and_modify(|(_, s)| {
                     s.count += 1;
                     if it.created_at >= s.latest_at {
                         s.latest_at = it.created_at;
                         s.latest_prompt = it.prompt.clone();
                     }
                 })
-                .or_insert_with(|| SessionSummary {
-                    session_id: sid,
-                    tool: it.tool,
-                    project: it.project,
-                    count: 1,
-                    latest_at: it.created_at,
-                    latest_prompt: it.prompt,
+                .or_insert_with(|| {
+                    (
+                        newest_id,
+                        SessionSummary {
+                            session_id: sid,
+                            tool: it.tool,
+                            project: it.project,
+                            count: 1,
+                            latest_at: it.created_at,
+                            latest_prompt: it.prompt,
+                        },
+                    )
                 });
         }
-        let mut out: Vec<SessionSummary> = map.into_values().collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.latest_at));
-        Ok(out.into_iter().take(limit).collect())
+        let mut out: Vec<(u64, SessionSummary)> = map.into_values().collect();
+        out.sort_by(|a, b| {
+            b.1.latest_at
+                .cmp(&a.1.latest_at)
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        Ok(page_from_all(
+            out.into_iter().map(|(_, s)| s).collect(),
+            offset,
+            limit,
+        ))
     }
 
     pub fn compact(&mut self) -> Result<bool, String> {
@@ -1158,6 +1324,42 @@ mod tests {
 
         store.set_memory_forgotten(m.id, false).unwrap();
         assert_eq!(store.list_memories(None, false, 10).unwrap().len(), 1);
+
+        // Paginate past the legacy 1000 cap with explicit truncation metadata.
+        for i in 0..1005 {
+            store
+                .add_memory(
+                    "ph",
+                    "project",
+                    "decision",
+                    "normal",
+                    &format!("bulk memory {i}"),
+                    None,
+                    "pending",
+                )
+                .unwrap();
+        }
+        assert_eq!(store.pending_memories().unwrap().len(), 1000);
+
+        let first = store.pending_memories_page(0, 1000).unwrap();
+        assert_eq!(first.total_scanned, 1005);
+        assert_eq!(first.items.len(), 1000);
+        assert!(first.truncated);
+        assert_eq!(first.next_offset, Some(1000));
+
+        let second = store
+            .pending_memories_page(first.next_offset.unwrap(), 1000)
+            .unwrap();
+        assert_eq!(second.total_scanned, 1005);
+        assert_eq!(second.items.len(), 5);
+        assert!(!second.truncated);
+        assert_eq!(second.next_offset, None);
+
+        let listed = store.list_memories_page(None, false, 1000, 1000).unwrap();
+        assert_eq!(listed.total_scanned, 1006);
+        assert_eq!(listed.items.len(), 6);
+        assert!(!listed.truncated);
+        assert_eq!(listed.next_offset, None);
     }
 
     #[test]
@@ -1538,6 +1740,61 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_removes_orphan_postings_and_embeddings() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        let (old_id, _) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "alpha unique", "ok", None)
+            .unwrap();
+        let (keep_id, _) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "alpha shared", "ok", None)
+            .unwrap();
+        store.store_embedding(old_id, &[0.1, 0.2]).unwrap();
+        store.store_embedding(keep_id, &[0.3, 0.4]).unwrap();
+
+        let tx = store.db.begin_write().unwrap();
+        let mut table = tx.open_table(INTERACTIONS_TABLE).unwrap();
+        let mut item: Interaction =
+            serde_json::from_str(table.get(old_id).unwrap().unwrap().value()).unwrap();
+        item.created_at = now_secs().saturating_sub(10 * 86_400);
+        let encoded = serde_json::to_string(&item).unwrap();
+        table.insert(old_id, encoded.as_str()).unwrap();
+        drop(table);
+        tx.commit().unwrap();
+
+        assert_eq!(store.cleanup_older_than(1, false).unwrap(), 1);
+        assert!(store.get_interaction(old_id).unwrap().is_none());
+        assert!(store.get_interaction(keep_id).unwrap().is_some());
+        assert!(!store.has_embedding(old_id).unwrap());
+        assert!(store.has_embedding(keep_id).unwrap());
+
+        let tx = store.db.begin_read().unwrap();
+        let index = tx.open_table(TOKEN_INDEX_TABLE).unwrap();
+        let embeddings = tx.open_table(EMBEDDINGS_TABLE).unwrap();
+        let mut postings: Vec<u64> = Vec::new();
+        for entry in index.iter().unwrap() {
+            let (_, v) = entry.unwrap();
+            let ids: Vec<u64> = serde_json::from_str(v.value()).unwrap();
+            assert!(!ids.contains(&old_id), "orphan posting for {old_id}");
+            postings.extend(ids);
+        }
+        assert!(postings.contains(&keep_id));
+        assert_eq!(embeddings.iter().unwrap().count(), 1);
+        drop((index, embeddings, tx));
+
+        let hits = store.search_interactions("shared", None, None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, keep_id);
+        let (new_id, inserted) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "alpha unique", "ok", None)
+            .unwrap();
+        assert!(inserted);
+        let hits = store.search_interactions("unique", None, None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, new_id);
+    }
+
+    #[test]
     fn open_retries_lock_contention_with_backoff() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("ph.redb");
@@ -1572,5 +1829,147 @@ mod tests {
         };
         assert!(err.contains("Failed to open redb"), "{}", err);
         assert!(!err.contains("after"), "{}", err);
+    }
+
+    #[test]
+    fn page_reports_truncation_and_paginates_memories_past_legacy_cap() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        for i in 0..1005 {
+            store
+                .add_memory(
+                    "ph",
+                    "project",
+                    "decision",
+                    "normal",
+                    &format!("memory {i}"),
+                    None,
+                    "pending",
+                )
+                .unwrap();
+        }
+
+        let first = store
+            .list_memories_page(Some("ph"), false, 0, 1000)
+            .unwrap();
+        assert_eq!(first.total_scanned, 1005);
+        assert_eq!(first.items.len(), 1000);
+        assert!(first.truncated);
+        assert_eq!(first.next_offset, Some(1000));
+
+        let tail = store
+            .list_memories_page(Some("ph"), false, first.next_offset.unwrap(), 1000)
+            .unwrap();
+        assert_eq!(tail.total_scanned, 1005);
+        assert_eq!(tail.items.len(), 5);
+        assert!(!tail.truncated);
+        assert_eq!(tail.next_offset, None);
+        assert_eq!(tail.items[0].id, 5);
+        assert_eq!(tail.items[4].id, 1);
+
+        // Legacy adapters still expose their 1000-row cap.
+        assert_eq!(store.pending_memories().unwrap().len(), 1000);
+        assert_eq!(
+            store
+                .search_memories("memory", Some("ph"), 10)
+                .unwrap()
+                .len(),
+            10
+        );
+
+        let pending = store.pending_memories_page(1000, 10).unwrap();
+        assert_eq!(pending.total_scanned, 1005);
+        assert_eq!(pending.items.len(), 5);
+        assert!(!pending.truncated);
+        assert_eq!(pending.next_offset, None);
+
+        let search_head = store
+            .search_memories_page("memory", Some("ph"), 0, 1000)
+            .unwrap();
+        assert_eq!(search_head.total_scanned, 1005);
+        assert_eq!(search_head.items.len(), 1000);
+        assert!(search_head.truncated);
+        assert_eq!(search_head.next_offset, Some(1000));
+
+        let search = store
+            .search_memories_page("memory", Some("ph"), 1000, 50)
+            .unwrap();
+        assert_eq!(search.total_scanned, 1005);
+        assert_eq!(search.items.len(), 5);
+        assert!(!search.truncated);
+        assert_eq!(search.next_offset, None);
+
+        let past_end = store
+            .list_memories_page(Some("ph"), false, 1005, 10)
+            .unwrap();
+        assert!(past_end.items.is_empty());
+        assert_eq!(past_end.total_scanned, 1005);
+        assert!(!past_end.truncated);
+        assert_eq!(past_end.next_offset, None);
+    }
+
+    #[test]
+    fn page_paginates_interactions_and_sessions_past_legacy_cap() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        for i in 0..2005 {
+            let sid = (i < 5).then(|| format!("s-{i}"));
+            store
+                .record_interaction(
+                    "claude",
+                    "ph",
+                    "/tmp/ph",
+                    &format!("turn {i}"),
+                    "ok",
+                    sid.as_deref(),
+                )
+                .unwrap();
+        }
+
+        let first = store.list_recent_page(None, None, 1990, 10).unwrap();
+        assert_eq!(first.total_scanned, 2005);
+        assert_eq!(first.items.len(), 10);
+        assert!(first.truncated);
+        assert_eq!(first.next_offset, Some(2000));
+
+        let tail = store
+            .list_recent_page(None, None, first.next_offset.unwrap(), 10)
+            .unwrap();
+        assert_eq!(tail.total_scanned, 2005);
+        assert_eq!(tail.items.len(), 5);
+        assert!(!tail.truncated);
+        assert_eq!(tail.next_offset, None);
+        assert_eq!(tail.items[0].id, 5);
+        assert_eq!(tail.items[4].id, 1);
+
+        let first_sessions = store.list_sessions_page(None, 0, 2000).unwrap();
+        assert_eq!(first_sessions.total_scanned, 2005);
+        assert_eq!(first_sessions.items.len(), 2000);
+        assert!(first_sessions.truncated);
+        assert_eq!(first_sessions.next_offset, Some(2000));
+
+        let tail_sessions = store
+            .list_sessions_page(None, first_sessions.next_offset.unwrap(), 10)
+            .unwrap();
+        assert_eq!(tail_sessions.total_scanned, 2005);
+        assert_eq!(tail_sessions.items.len(), 5);
+        assert!(!tail_sessions.truncated);
+        assert_eq!(tail_sessions.next_offset, None);
+
+        let mut ids: BTreeSet<String> = first_sessions
+            .items
+            .iter()
+            .chain(tail_sessions.items.iter())
+            .map(|s| s.session_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2005);
+        for i in 0..5 {
+            assert!(ids.remove(&format!("s-{i}")));
+        }
+        assert_eq!(ids.len(), 2000);
+
+        // Legacy adapters keep their caps on total returned rows.
+        assert_eq!(store.list_sessions(10, None).unwrap().len(), 10);
+        assert_eq!(store.list_sessions(3000, None).unwrap().len(), 2000);
     }
 }
