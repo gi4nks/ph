@@ -10,7 +10,7 @@
 - Sapiens remote is strictly optional; failures degrade to local-only operation with a pending-sync queue so nothing is lost.
 
 ## Key Modules / Entry Points
-- `src/main.rs` — CLI entry point; subcommands (`setup`, `hook`, `import`, `wrap`, `search`, `show`, `context`, `status`, `doctor`, `memory`, `sapiens`, `remote`, `embed`, `models`, `analyze`, `mcp`) plus an `external_subcommand` fallback for `ph <tool> ...`.
+- `src/main.rs` — CLI entry point; subcommands (`version`, `setup`, `hook`, `import`, `wrap`, `search`, `show`, `last`, `star`, `cleanup`, `context`, `memory`, `sapiens`, `config`/`settings`, `status`, `doctor`, `mcp`, `models`, `analyze`, `embed-all`, `sessions`, `timeline`, `export`, `vacuum`, `remote`) plus an `external_subcommand` fallback for `ph <tool> ...`.
 - `src/db.rs` — `PhStore`: redb schema, `record_interaction`, token index, `search_interactions`/`search_memories`/`search_hybrid`, embeddings, pending-sync state.
 - `src/hook.rs` — hook capture adapter (`run_hook`, `project_name_from_cwd`); reads JSON from stdin or `--prompt`/`--response`/`--cwd` flags.
 - `src/importer.rs` — import/wrap adapters (`import_tool`, `wrap_tool`, `parse_jsonl_turns`, `default_tool_paths`, `ImportStats`).
@@ -19,7 +19,7 @@
 - `src/sapiens.rs` — optional remote client (health, memory search/propose, canonical facts); `src/ai.rs` — LLM calls incl. `fetch_embedding`; `src/config.rs` — config/env resolution; `src/setup.rs` — hook setup wizard.
 
 ## Shared Helpers (Reuse First)
-- `PhStore::record_interaction` — the only capture path; always dedup + redact before insert.
+- `PhStore::record_interaction` — the only capture path (SHA-256 context dedup); adapters (`run_hook`, `import_tool`, `wrap_tool`) call `redact_secrets` under `cfg.redact_secrets`; memories are not redacted.
 - `search_hybrid` / `search_interactions` / `search_memories` — reuse for any recall feature; do not re-implement ranking.
 - `build_project_context` — reuse for context assembly (CLI `ph context` and MCP `get_project_context`).
 - `resolve_sapiens_url/token/scope` (config) — single source of truth for Sapiens config layering (env > config file).

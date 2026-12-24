@@ -24,7 +24,12 @@ supply-chain and portability risks.
 - Negative: `redb` is single-writer and less flexible than a full SQL database; complex queries must be handled in application code.
 - Neutral: future storage changes would require a migration path, but the embedded-store abstraction keeps this contained.
 
-## Scope/Files
-- `Cargo.toml` (dependency choices, no C-linked crates)
-- `src/` (all application code)
-- `docs/ARCHITECTURE.md`
+## Scope/Files (decision → code symbols)
+- `Cargo.toml` — `edition = "2021"`, dependencies `clap`, `owo-colors`, `redb`, `reqwest` (`default-features = false`, `rustls-tls`, `json`), `serde`, `serde_json`, `sha2`, `tokio`; dev-dep `tempfile`.
+- `src/config.rs` — `ph_home_dir` (`PH_HOME` / `HOME/.ph`), `resolve_db_path` (`PH_DB` > `cfg.db_path` > `home/ph.redb`), `save_config_to` (`0600` on Unix), `print_version`.
+- `src/db.rs` — `PhStore::open` (creates all six `redb` `TableDefinition`s: `META_TABLE`, `INTERACTIONS_TABLE`, `HASHES_TABLE`, `TOKEN_INDEX_TABLE`, `MEMORIES_TABLE`, `EMBEDDINGS_TABLE`; retries `"already open"` lock up to 60 × 25ms).
+- `src/main.rs` — `Cli`, `main` (single binary entry point).
+- `docs/ARCHITECTURE.md` — storage table and configuration overview.
+
+## Audit (2026-12-24)
+- Status/Decision/Consequences verified against `Cargo.toml` and `src/`: no drift. All declared paths exist; `src/ai.rs` and `src/sapiens.rs` use `reqwest` with `rustls-tls` and no OpenSSL or C-linked crate.
