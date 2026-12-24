@@ -10,7 +10,7 @@ use db::PhStore;
 use hook::{project_name_from_cwd, run_hook};
 use mcp::run_mcp_stdio;
 use owo_colors::OwoColorize;
-use setup::run_setup;
+use setup::{run_setup, SetupOptions};
 use std::path::PathBuf;
 use tokio::runtime::Runtime;
 
@@ -29,10 +29,19 @@ struct Cli {
 enum Commands {
     /// Show version and active configuration summary
     Version,
-    /// Interactive setup wizard (~/.ph/config.json) or hook setup guide
+    /// Interactive setup wizard (~/.ph/config.json) or install hooks for a tool
     Setup {
         /// Optional tool target: claude, codex, gemini, agy, opencode, all
         target: Option<String>,
+        /// Print hook entry points without installing anything
+        #[arg(long)]
+        guide: bool,
+        /// Show planned hook installation without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite existing ph hook scripts and config entries
+        #[arg(long)]
+        force: bool,
     },
     /// Capture hook payload from stdin or flags
     Hook {
@@ -440,8 +449,22 @@ fn main() {
 
     match cmd {
         Commands::Version => print_version(&cfg, &home),
-        Commands::Setup { target } => {
-            if let Err(e) = run_setup(&home, target.as_deref()) {
+        Commands::Setup {
+            target,
+            guide,
+            dry_run,
+            force,
+        } => {
+            if guide {
+                setup::print_hook_setup(target.as_deref().unwrap_or("all"));
+                return;
+            }
+            let opts = SetupOptions {
+                dry_run,
+                force,
+                ..SetupOptions::default()
+            };
+            if let Err(e) = run_setup(&home, target.as_deref(), &opts) {
                 eprintln!("{}", e.red());
                 std::process::exit(1);
             }
