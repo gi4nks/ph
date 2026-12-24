@@ -505,14 +505,24 @@ impl PhStore {
                 tokenize(&format!("{} {} {} {}", project, tool, prompt, response))
                     .into_iter()
                     .collect();
-            for tok in unique_tokens {
-                let mut ids: Vec<u64> = match index.get(tok.as_str()).map_err(|e| e.to_string())? {
-                    Some(v) => serde_json::from_str(v.value()).unwrap_or_default(),
-                    None => Vec::new(),
-                };
+            // Stage all affected postings in a single read pass, then write each
+            // postings list once instead of re-reading/re-serializing per token.
+            let mut postings: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+            for entry in index.iter().map_err(|e| e.to_string())? {
+                let (k, v) = entry.map_err(|e| e.to_string())?;
+                if !unique_tokens.contains(k.value()) {
+                    continue;
+                }
+                let mut ids: Vec<u64> = serde_json::from_str(v.value()).unwrap_or_default();
                 if ids.last().copied() != Some(next_id) {
                     ids.push(next_id);
                 }
+                postings.insert(k.value().to_string(), ids);
+            }
+            for tok in &unique_tokens {
+                postings.entry(tok.clone()).or_insert_with(|| vec![next_id]);
+            }
+            for (tok, ids) in postings {
                 let encoded = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
                 index
                     .insert(tok.as_str(), encoded.as_str())
@@ -693,17 +703,61 @@ impl PhStore {
                 }
             }
         }
-        if dry_run {
+        if dry_run || victims.is_empty() {
             return Ok(victims.len());
         }
+        let victim_ids: BTreeSet<u64> = victims.iter().map(|(id, _)| *id).collect();
+        let mut index_updates: Vec<(String, Option<String>)> = Vec::new();
         {
             let mut table = tx
                 .open_table(INTERACTIONS_TABLE)
                 .map_err(|e| e.to_string())?;
             let mut hashes = tx.open_table(HASHES_TABLE).map_err(|e| e.to_string())?;
+            let index = tx
+                .open_table(TOKEN_INDEX_TABLE)
+                .map_err(|e| e.to_string())?;
+            for entry in index.iter().map_err(|e| e.to_string())? {
+                let (k, v) = entry.map_err(|e| e.to_string())?;
+                let Ok(mut ids) = serde_json::from_str::<Vec<u64>>(v.value()) else {
+                    continue;
+                };
+                let before = ids.len();
+                ids.retain(|id| !victim_ids.contains(id));
+                if ids.len() != before {
+                    let encoded = if ids.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(&ids).map_err(|e| e.to_string())?)
+                    };
+                    index_updates.push((k.value().to_string(), encoded));
+                }
+            }
+            drop(index);
             for (id, hash) in &victims {
                 table.remove(*id).map_err(|e| e.to_string())?;
                 hashes.remove(hash.as_str()).map_err(|e| e.to_string())?;
+            }
+            drop((table, hashes));
+        }
+        {
+            let mut index = tx
+                .open_table(TOKEN_INDEX_TABLE)
+                .map_err(|e| e.to_string())?;
+            for (tok, encoded) in index_updates {
+                match encoded {
+                    Some(encoded) => {
+                        index
+                            .insert(tok.as_str(), encoded.as_str())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    None => {
+                        index.remove(tok.as_str()).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            let mut embeddings = tx.open_table(EMBEDDINGS_TABLE).map_err(|e| e.to_string())?;
+            for id in &victim_ids {
+                embeddings.remove(*id).map_err(|e| e.to_string())?;
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -1683,6 +1737,61 @@ mod tests {
         assert_eq!(store.cleanup_older_than(1, true).unwrap(), 0);
         assert!(store.get_interaction(id3).unwrap().is_some());
         let _ = store.compact().unwrap();
+    }
+
+    #[test]
+    fn cleanup_removes_orphan_postings_and_embeddings() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        let (old_id, _) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "alpha unique", "ok", None)
+            .unwrap();
+        let (keep_id, _) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "alpha shared", "ok", None)
+            .unwrap();
+        store.store_embedding(old_id, &[0.1, 0.2]).unwrap();
+        store.store_embedding(keep_id, &[0.3, 0.4]).unwrap();
+
+        let tx = store.db.begin_write().unwrap();
+        let mut table = tx.open_table(INTERACTIONS_TABLE).unwrap();
+        let mut item: Interaction =
+            serde_json::from_str(table.get(old_id).unwrap().unwrap().value()).unwrap();
+        item.created_at = now_secs().saturating_sub(10 * 86_400);
+        let encoded = serde_json::to_string(&item).unwrap();
+        table.insert(old_id, encoded.as_str()).unwrap();
+        drop(table);
+        tx.commit().unwrap();
+
+        assert_eq!(store.cleanup_older_than(1, false).unwrap(), 1);
+        assert!(store.get_interaction(old_id).unwrap().is_none());
+        assert!(store.get_interaction(keep_id).unwrap().is_some());
+        assert!(!store.has_embedding(old_id).unwrap());
+        assert!(store.has_embedding(keep_id).unwrap());
+
+        let tx = store.db.begin_read().unwrap();
+        let index = tx.open_table(TOKEN_INDEX_TABLE).unwrap();
+        let embeddings = tx.open_table(EMBEDDINGS_TABLE).unwrap();
+        let mut postings: Vec<u64> = Vec::new();
+        for entry in index.iter().unwrap() {
+            let (_, v) = entry.unwrap();
+            let ids: Vec<u64> = serde_json::from_str(v.value()).unwrap();
+            assert!(!ids.contains(&old_id), "orphan posting for {old_id}");
+            postings.extend(ids);
+        }
+        assert!(postings.contains(&keep_id));
+        assert_eq!(embeddings.iter().unwrap().count(), 1);
+        drop((index, embeddings, tx));
+
+        let hits = store.search_interactions("shared", None, None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, keep_id);
+        let (new_id, inserted) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "alpha unique", "ok", None)
+            .unwrap();
+        assert!(inserted);
+        let hits = store.search_interactions("unique", None, None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, new_id);
     }
 
     #[test]
