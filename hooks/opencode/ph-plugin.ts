@@ -38,7 +38,12 @@ function debugDiag(message: string): void {
   }
 }
 
-async function callPhLog(
+function debugStageError(stage: string, err: unknown): void {
+  const detail = err instanceof Error ? err.message : String(err);
+  debugDiag(`tool=opencode stage=${stage} status=error error=${detail}`);
+}
+
+async function callPhHook(
   prompt: PendingPrompt,
   response: string,
   workdir: string,
@@ -59,7 +64,7 @@ async function callPhLog(
 
   const json = JSON.stringify(payload);
   const debug = phDebugEnabled();
-  const child = spawn('ph', ['log'], {
+  const child = spawn('ph', ['hook', 'opencode'], {
     stdio: ['pipe', 'ignore', 'pipe'],
     detached: !debug,
   });
@@ -70,21 +75,21 @@ async function callPhLog(
     code === null ? `signal=${signal ?? 'unknown'}` : `status=${code}`;
 
   child.stdin?.on('error', (err: Error) => {
-    debugDiag(`tool=opencode stage=log status=stdin_error error=${err.message}`);
+    debugDiag(`tool=opencode stage=hook status=stdin_error error=${err.message}`);
   });
 
   if (debug) {
     await new Promise<void>((resolve, reject) => {
       child.on('error', (err: Error) => {
-        debugDiag(`tool=opencode stage=log status=spawn_error workdir=${workdir} error=${err.message}`);
-        reject(new Error(`ph log failed to spawn: ${err.message}`));
+        debugDiag(`tool=opencode stage=hook status=spawn_error workdir=${workdir} error=${err.message}`);
+        reject(new Error(`ph hook opencode failed to spawn: ${err.message}`));
       });
       child.on('close', (code, signal) => {
         const label = exitLabel(code, signal);
         const detail = stderrText();
-        debugDiag(`tool=opencode stage=log ${label} workdir=${workdir}${detail ? ` error=${detail}` : ''}`);
+        debugDiag(`tool=opencode stage=hook ${label} workdir=${workdir}${detail ? ` error=${detail}` : ''}`);
         if (code === 0) resolve();
-        else reject(new Error(`ph log failed: ${label}${detail ? `: ${detail}` : ''}`));
+        else reject(new Error(`ph hook opencode failed: ${label}${detail ? `: ${detail}` : ''}`));
       });
       child.stdin?.end(json);
     });
@@ -92,12 +97,12 @@ async function callPhLog(
   }
 
   child.on('error', (err: Error) => {
-    debugDiag(`tool=opencode stage=log status=spawn_error workdir=${workdir} error=${err.message}`);
+    debugDiag(`tool=opencode stage=hook status=spawn_error workdir=${workdir} error=${err.message}`);
   });
   child.on('close', (code, signal) => {
     if (code !== 0) {
       const detail = stderrText();
-      debugDiag(`tool=opencode stage=log ${exitLabel(code, signal)} workdir=${workdir}${detail ? ` error=${detail}` : ''}`);
+      debugDiag(`tool=opencode stage=hook ${exitLabel(code, signal)} workdir=${workdir}${detail ? ` error=${detail}` : ''}`);
     }
   });
   child.stdin?.end(json);
@@ -108,7 +113,7 @@ async function flushSession(sessionID: string, directory: string): Promise<void>
   const session = sessions.get(sessionID);
   if (!session || session.flushed || !session.prompt?.text || !session.response) return;
   session.flushed = true;
-  await callPhLog(session.prompt, session.response, directory);
+  await callPhHook(session.prompt, session.response, directory);
 }
 
 export const PhOpenCodePlugin: Plugin = async ({ directory }) => {
@@ -149,6 +154,7 @@ export const PhOpenCodePlugin: Plugin = async ({ directory }) => {
           }
         }
       } catch (err) {
+        debugStageError('chat.message', err);
         if (phDebugEnabled()) throw err;
       }
     },
@@ -167,6 +173,7 @@ export const PhOpenCodePlugin: Plugin = async ({ directory }) => {
           await flushSession(input.sessionID, directory);
         }
       } catch (err) {
+        debugStageError('text.complete', err);
         if (phDebugEnabled()) throw err;
       }
     },
@@ -184,6 +191,7 @@ export const PhOpenCodePlugin: Plugin = async ({ directory }) => {
           await flushSession(sessionID, directory);
         }
       } catch (err) {
+        debugStageError('event', err);
         if (phDebugEnabled()) throw err;
       }
     },
