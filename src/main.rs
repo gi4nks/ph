@@ -1,12 +1,4 @@
-mod ai;
-mod config;
-mod context;
-mod db;
-mod hook;
-mod importer;
-mod mcp;
-mod sapiens;
-mod setup;
+use ph::{ai, config, context, db, hook, importer, mcp, sapiens, setup};
 
 use clap::{Parser, Subcommand};
 use config::{
@@ -18,7 +10,7 @@ use db::PhStore;
 use hook::{project_name_from_cwd, run_hook};
 use mcp::run_mcp_stdio;
 use owo_colors::OwoColorize;
-use setup::run_setup;
+use setup::{run_setup, SetupOptions};
 use std::path::PathBuf;
 use tokio::runtime::Runtime;
 
@@ -37,10 +29,19 @@ struct Cli {
 enum Commands {
     /// Show version and active configuration summary
     Version,
-    /// Interactive setup wizard (~/.ph/config.json) or hook setup guide
+    /// Interactive setup wizard (~/.ph/config.json) or install hooks for a tool
     Setup {
         /// Optional tool target: claude, codex, gemini, agy, opencode, all
         target: Option<String>,
+        /// Print hook entry points without installing anything
+        #[arg(long)]
+        guide: bool,
+        /// Show planned hook installation without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite existing ph hook scripts and config entries
+        #[arg(long)]
+        force: bool,
     },
     /// Capture hook payload from stdin or flags
     Hook {
@@ -163,6 +164,10 @@ enum Commands {
     Sessions {
         #[arg(default_value_t = 15)]
         limit: usize,
+        #[arg(long = "limit", value_name = "LIMIT")]
+        explicit_limit: Option<usize>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         #[arg(long)]
         project: Option<String>,
         #[arg(long)]
@@ -181,6 +186,10 @@ enum Commands {
     Export {
         #[arg(long, default_value = "md")]
         format: String,
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         #[arg(long)]
         project: Option<String>,
         #[arg(long)]
@@ -231,6 +240,8 @@ enum MemoryCmd {
         all: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     Search {
         query: Vec<String>,
@@ -238,6 +249,8 @@ enum MemoryCmd {
         project: Option<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     Forget {
         id: u64,
@@ -349,6 +362,79 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+fn print_truncation_notice<T>(page: &db::Page<T>) {
+    if let Some(next) = page.next_offset {
+        eprintln!(
+            "{}",
+            format!(
+                "Truncated: showing {} of {} results; use --offset {} for the next page.",
+                page.items.len(),
+                page.total_scanned,
+                next
+            )
+            .yellow()
+        );
+    }
+}
+
+fn ph_debug_enabled() -> bool {
+    std::env::var("PH_DEBUG")
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            !v.is_empty() && v != "0" && v != "false" && v != "no"
+        })
+        .unwrap_or(false)
+}
+
+fn debug_diag(message: &str) {
+    if ph_debug_enabled() {
+        eprintln!("{}", format!("ph debug: {}", message).dimmed());
+    }
+}
+
+fn record_sync_failure(store: &PhStore, stage: &str, err: &str) {
+    debug_diag(&format!("{} failed: {}", stage, err));
+    if let Err(e) = store.record_sync_failure() {
+        debug_diag(&format!("failed to record sync_failures counter: {}", e));
+    }
+}
+
+fn hook_failure(
+    stage: &str,
+    tool: &str,
+    db_path: &std::path::Path,
+    err: &str,
+    store: Option<&PhStore>,
+) -> ! {
+    if let Some(store) = store {
+        if let Err(e) = store.record_dropped_capture() {
+            debug_diag(&format!("failed to record dropped_captures counter: {}", e));
+        }
+    }
+    eprintln!(
+        "{}",
+        format!("ph hook: {} for {} failed: {}", stage, tool, err).red()
+    );
+    if ph_debug_enabled() {
+        eprintln!(
+            "{}",
+            format!(
+                "ph hook debug: stage={} tool={} db={}",
+                stage,
+                tool,
+                db_path.display()
+            )
+            .dimmed()
+        );
+    } else {
+        eprintln!(
+            "{}",
+            "ph hook: set PH_DEBUG=1 for diagnostic details.".dimmed()
+        );
+    }
+    std::process::exit(1);
+}
+
 fn main() {
     let cli = Cli::parse();
     let home = ph_home_dir();
@@ -363,8 +449,22 @@ fn main() {
 
     match cmd {
         Commands::Version => print_version(&cfg, &home),
-        Commands::Setup { target } => {
-            if let Err(e) = run_setup(&home, target.as_deref()) {
+        Commands::Setup {
+            target,
+            guide,
+            dry_run,
+            force,
+        } => {
+            if guide {
+                setup::print_hook_setup(target.as_deref().unwrap_or("all"));
+                return;
+            }
+            let opts = SetupOptions {
+                dry_run,
+                force,
+                ..SetupOptions::default()
+            };
+            if let Err(e) = run_setup(&home, target.as_deref(), &opts) {
                 eprintln!("{}", e.red());
                 std::process::exit(1);
             }
@@ -376,12 +476,9 @@ fn main() {
             cwd: hook_cwd,
         } => {
             let db_path = resolve_db_path(&cfg, &home);
-            let store = match PhStore::open(&db_path) {
+            let store = match PhStore::open_with_config(&db_path, &cfg) {
                 Ok(s) => s,
-                Err(e) => {
-                    eprintln!("{}", e.red());
-                    std::process::exit(1);
-                }
+                Err(e) => hook_failure("open database", &tool, &db_path, &e, None),
             };
             if let Err(e) = run_hook(
                 &store,
@@ -391,8 +488,7 @@ fn main() {
                 response.as_deref(),
                 hook_cwd.as_deref(),
             ) {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
+                hook_failure("capture interaction", &tool, &db_path, &e, Some(&store));
             }
         }
         Commands::Search {
@@ -404,10 +500,11 @@ fn main() {
             semantic,
             json,
         } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let proj_filter = if all {
                 None
             } else {
@@ -454,10 +551,11 @@ fn main() {
             full,
             json,
         } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let Some(it) = store.get_interaction(id).unwrap_or(None) else {
                 eprintln!("Interaction #{} not found.", id);
                 std::process::exit(1);
@@ -488,10 +586,11 @@ fn main() {
             all,
             tool,
         } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let proj_filter = if all {
                 None
             } else {
@@ -515,10 +614,11 @@ fn main() {
             }
         }
         Commands::Star { id } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             match store.toggle_star(id) {
                 Ok(Some(true)) => println!("Starred #{}", id),
                 Ok(Some(false)) => println!("Unstarred #{}", id),
@@ -533,10 +633,11 @@ fn main() {
             }
         }
         Commands::Cleanup { days, dry_run } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             match store.cleanup_older_than(days, dry_run) {
                 Ok(n) if dry_run => println!("Dry run: {} interactions would be removed.", n),
                 Ok(n) => println!("Removed {} interactions older than {} days.", n, days),
@@ -552,10 +653,11 @@ fn main() {
             budget,
             json,
         } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let proj = project.as_deref().unwrap_or(&current_project);
             let q = query.join(" ");
             let rt = Runtime::new().unwrap();
@@ -581,10 +683,11 @@ fn main() {
             }
         }
         Commands::Memory { action } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let rt = Runtime::new().unwrap();
             match action {
                 MemoryCmd::Add {
@@ -599,6 +702,11 @@ fn main() {
                         eprintln!("Usage: ph memory add <content>");
                         std::process::exit(1);
                     }
+                    let text = if cfg.redact_secrets {
+                        db::redact_secrets(&text)
+                    } else {
+                        text
+                    };
                     let proj = project.as_deref().unwrap_or(&current_project);
                     let sync_status = if cfg.sapiens_auto_sync
                         && sensitivity != "sensitive"
@@ -606,7 +714,10 @@ fn main() {
                     {
                         match rt.block_on(sapiens::propose_memory(&cfg, &text, Some(&scope))) {
                             Ok(_) => "synced",
-                            Err(_) => "pending",
+                            Err(e) => {
+                                record_sync_failure(&store, "sapiens propose_memory", &e);
+                                "pending"
+                            }
                         }
                     } else {
                         "local"
@@ -628,13 +739,21 @@ fn main() {
                     project,
                     all,
                     limit,
+                    offset,
                 } => {
                     let proj = if all {
                         None
                     } else {
                         Some(project.as_deref().unwrap_or(&current_project))
                     };
-                    for m in store.list_memories(proj, false, limit).unwrap_or_default() {
+                    let page = store
+                        .list_memories_page(proj, false, offset, limit)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        });
+                    print_truncation_notice(&page);
+                    for m in page.items {
                         println!(
                             "{} [{}·{}] {}",
                             format!("#{}", m.id).cyan().bold(),
@@ -648,12 +767,17 @@ fn main() {
                     query,
                     project,
                     limit,
+                    offset,
                 } => {
                     let q = query.join(" ");
-                    for m in store
-                        .search_memories(&q, project.as_deref(), limit)
-                        .unwrap_or_default()
-                    {
+                    let page = store
+                        .search_memories_page(&q, project.as_deref(), offset, limit)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        });
+                    print_truncation_notice(&page);
+                    for m in page.items {
                         println!(
                             "{} [{}] {}",
                             format!("#{}", m.id).cyan().bold(),
@@ -695,15 +819,26 @@ fn main() {
                         eprintln!("Sapiens URL not configured.");
                         std::process::exit(1);
                     }
-                    let pending = store.pending_memories().unwrap_or_default();
+                    let pending = store
+                        .pending_memories_page(0, usize::MAX)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        })
+                        .items;
                     let mut synced = 0usize;
                     for m in pending {
-                        if rt
-                            .block_on(sapiens::propose_memory(&cfg, &m.content, Some(&m.scope)))
-                            .is_ok()
+                        match rt.block_on(sapiens::propose_memory(&cfg, &m.content, Some(&m.scope)))
                         {
-                            let _ = store.set_memory_sync_status(m.id, "synced");
-                            synced += 1;
+                            Ok(_) => {
+                                let _ = store.set_memory_sync_status(m.id, "synced");
+                                synced += 1;
+                            }
+                            Err(e) => record_sync_failure(
+                                &store,
+                                &format!("sapiens propose_memory for memory #{}", m.id),
+                                &e,
+                            ),
                         }
                     }
                     println!("Synced {} pending memories to Sapiens.", synced);
@@ -1006,7 +1141,7 @@ fn main() {
         },
         Commands::Status => {
             let db_path = resolve_db_path(&cfg, &home);
-            let store = PhStore::open(&db_path).unwrap_or_else(|e| {
+            let store = PhStore::open_with_config(&db_path, &cfg).unwrap_or_else(|e| {
                 eprintln!("{}", e.red());
                 std::process::exit(1);
             });
@@ -1040,6 +1175,22 @@ fn main() {
                 "starred".bold(),
                 st.starred.to_string().yellow()
             );
+            println!(
+                "  {:<22} {}",
+                "dropped_captures".bold(),
+                st.dropped_captures.to_string().yellow()
+            );
+            println!(
+                "  {:<22} {}",
+                "sync_failures".bold(),
+                st.sync_failures.to_string().yellow()
+            );
+            if st.dropped_captures > 0 || st.sync_failures > 0 {
+                debug_diag(&format!(
+                    "status counters: dropped_captures={} sync_failures={}",
+                    st.dropped_captures, st.sync_failures
+                ));
+            }
 
             if !st.by_tool.is_empty() {
                 println!("\n{} {}", "▸".magenta().bold(), "Tools".magenta().bold());
@@ -1068,7 +1219,7 @@ fn main() {
         Commands::Doctor => {
             print_version(&cfg, &home);
             let db_path = resolve_db_path(&cfg, &home);
-            match PhStore::open(&db_path) {
+            match PhStore::open_with_config(&db_path, &cfg) {
                 Ok(store) => {
                     let st = store.stats().unwrap();
                     println!(
@@ -1091,10 +1242,11 @@ fn main() {
             }
         }
         Commands::Remote { action } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let rt = Runtime::new().unwrap();
             match action {
                 RemoteCmd::Status => {
@@ -1127,18 +1279,30 @@ fn main() {
                         Some(project.as_deref().unwrap_or(&current_project))
                     };
                     let mut pushed_memories = 0usize;
-                    for m in store.pending_memories().unwrap_or_default() {
+                    let pending = store
+                        .pending_memories_page(0, usize::MAX)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}", e.red());
+                            std::process::exit(1);
+                        })
+                        .items;
+                    for m in pending {
                         if let Some(p) = proj {
                             if m.project != p {
                                 continue;
                             }
                         }
-                        if rt
-                            .block_on(sapiens::propose_memory(&cfg, &m.content, Some(&m.scope)))
-                            .is_ok()
+                        match rt.block_on(sapiens::propose_memory(&cfg, &m.content, Some(&m.scope)))
                         {
-                            let _ = store.set_memory_sync_status(m.id, "synced");
-                            pushed_memories += 1;
+                            Ok(_) => {
+                                let _ = store.set_memory_sync_status(m.id, "synced");
+                                pushed_memories += 1;
+                            }
+                            Err(e) => record_sync_failure(
+                                &store,
+                                &format!("sapiens propose_memory for memory #{}", m.id),
+                                &e,
+                            ),
                         }
                     }
                     let mut pushed_interactions = 0usize;
@@ -1153,12 +1317,17 @@ fn main() {
                             truncate(&it.prompt, 300),
                             truncate(&it.response, 400)
                         );
-                        if rt
-                            .block_on(sapiens::propose_memory(&cfg, &summary, Some("project")))
-                            .is_ok()
+                        match rt.block_on(sapiens::propose_memory(&cfg, &summary, Some("project")))
                         {
-                            let _ = store.mark_interaction_synced(it.id);
-                            pushed_interactions += 1;
+                            Ok(_) => {
+                                let _ = store.mark_interaction_synced(it.id);
+                                pushed_interactions += 1;
+                            }
+                            Err(e) => record_sync_failure(
+                                &store,
+                                &format!("sapiens propose_memory for interaction #{}", it.id),
+                                &e,
+                            ),
                         }
                     }
                     println!(
@@ -1169,10 +1338,11 @@ fn main() {
             }
         }
         Commands::Mcp => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let rt = Runtime::new().unwrap();
             if let Err(e) = rt.block_on(run_mcp_stdio(&store, &cfg, &current_project)) {
                 eprintln!("{}", e.red());
@@ -1184,10 +1354,11 @@ fn main() {
             path,
             dry_run,
         } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             match importer::import_tool(&store, &cfg, &tool, path.as_deref(), dry_run) {
                 Ok(st) => println!(
                     "Import ({}) complete: files={} found={} inserted={} duplicates={}",
@@ -1200,10 +1371,11 @@ fn main() {
             }
         }
         Commands::Wrap { tool, args } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             match importer::wrap_tool(&store, &cfg, &tool, &args, &cwd) {
                 Ok(code) => std::process::exit(code),
                 Err(e) => {
@@ -1230,7 +1402,7 @@ fn main() {
         Commands::Analyze { id, save, json } => {
             let db_path = resolve_db_path(&cfg, &home);
             let it = {
-                let store = PhStore::open(&db_path).unwrap_or_else(|e| {
+                let store = PhStore::open_with_config(&db_path, &cfg).unwrap_or_else(|e| {
                     eprintln!("{}", e.red());
                     std::process::exit(1);
                 });
@@ -1256,20 +1428,38 @@ fn main() {
                     }
                     if save {
                         if let Some(cand) = res.memory_candidate.filter(|s| !s.trim().is_empty()) {
-                            let sync_status =
-                                if cfg.sapiens_auto_sync && resolve_sapiens_url(&cfg).is_some() {
-                                    match rt.block_on(sapiens::propose_memory(
-                                        &cfg,
-                                        &cand,
-                                        Some("project"),
-                                    )) {
-                                        Ok(_) => "synced",
-                                        Err(_) => "pending",
+                            let cand = if cfg.redact_secrets {
+                                db::redact_secrets(&cand)
+                            } else {
+                                cand
+                            };
+                            let store = PhStore::open_with_config(&db_path, &cfg);
+                            let sync_status = if cfg.sapiens_auto_sync
+                                && resolve_sapiens_url(&cfg).is_some()
+                            {
+                                match rt.block_on(sapiens::propose_memory(
+                                    &cfg,
+                                    &cand,
+                                    Some("project"),
+                                )) {
+                                    Ok(_) => "synced",
+                                    Err(e) => {
+                                        match &store {
+                                            Ok(s) => {
+                                                record_sync_failure(s, "sapiens propose_memory", &e)
+                                            }
+                                            Err(db_err) => debug_diag(&format!(
+                                                "sapiens propose_memory failed: {} (db open failed: {})",
+                                                e, db_err
+                                            )),
+                                        }
+                                        "pending"
                                     }
-                                } else {
-                                    "local"
-                                };
-                            if let Ok(store) = PhStore::open(&db_path) {
+                                }
+                            } else {
+                                "local"
+                            };
+                            if let Ok(store) = store {
                                 let _ = store.add_memory(
                                     &it.project,
                                     "project",
@@ -1298,10 +1488,11 @@ fn main() {
             all,
             limit,
         } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let proj = if all {
                 None
             } else {
@@ -1330,24 +1521,33 @@ fn main() {
         }
         Commands::Sessions {
             limit,
+            explicit_limit,
+            offset,
             project,
             all,
         } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let proj = if all {
                 None
             } else {
                 Some(project.as_deref().unwrap_or(&current_project))
             };
-            let sessions = store.list_sessions(limit, proj).unwrap_or_default();
-            if sessions.is_empty() {
+            let page = store
+                .list_sessions_page(proj, offset, explicit_limit.unwrap_or(limit))
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
+            print_truncation_notice(&page);
+            if page.items.is_empty() {
                 println!("{}", "No sessions found.".dimmed());
                 return;
             }
-            for s in sessions {
+            for s in page.items {
                 println!(
                     "{} [{} · {} turns] {} {}",
                     s.session_id.cyan().bold(),
@@ -1363,10 +1563,11 @@ fn main() {
             project,
             all,
         } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let proj = if all {
                 None
             } else {
@@ -1389,20 +1590,30 @@ fn main() {
         }
         Commands::Export {
             format,
+            limit,
+            offset,
             project,
             all,
             out,
         } => {
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             let proj = if all {
                 None
             } else {
                 Some(project.as_deref().unwrap_or(&current_project))
             };
-            let items = store.list_recent(1000, proj, None).unwrap_or_default();
+            let page = store
+                .list_recent_page(proj, None, offset, limit)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
+            print_truncation_notice(&page);
+            let items = page.items;
             let rendered = if format.eq_ignore_ascii_case("json") {
                 serde_json::to_string_pretty(&items).unwrap_or_default()
             } else {
@@ -1426,10 +1637,11 @@ fn main() {
             }
         }
         Commands::Vacuum => {
-            let mut store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let mut store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             match store.compact() {
                 Ok(true) => println!("Compacted redb database."),
                 Ok(false) => println!("Database already compact."),
@@ -1444,10 +1656,11 @@ fn main() {
                 print_guide();
                 return;
             };
-            let store = PhStore::open(&resolve_db_path(&cfg, &home)).unwrap_or_else(|e| {
-                eprintln!("{}", e.red());
-                std::process::exit(1);
-            });
+            let store = PhStore::open_with_config(&resolve_db_path(&cfg, &home), &cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}", e.red());
+                    std::process::exit(1);
+                });
             match importer::wrap_tool(&store, &cfg, tool, rest, &cwd) {
                 Ok(code) => std::process::exit(code),
                 Err(e) => {

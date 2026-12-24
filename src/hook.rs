@@ -25,9 +25,32 @@ pub fn run_hook(
     if !io::stdin().is_terminal() {
         let _ = io::stdin().read_to_string(&mut stdin_raw);
     }
+    run_hook_with_stdin(
+        store,
+        cfg,
+        tool,
+        prompt_arg,
+        response_arg,
+        cwd_arg,
+        &stdin_raw,
+        &default_cwd,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn run_hook_with_stdin(
+    store: &PhStore,
+    cfg: &PhConfig,
+    tool: &str,
+    prompt_arg: Option<&str>,
+    response_arg: Option<&str>,
+    cwd_arg: Option<&Path>,
+    stdin_raw: &str,
+    default_cwd: &Path,
+) -> Result<(), String> {
+    store.set_redact_secrets(cfg.redact_secrets);
     let parsed: Option<Value> = if !stdin_raw.trim().is_empty() {
-        serde_json::from_str(&stdin_raw).ok()
+        serde_json::from_str(stdin_raw).ok()
     } else {
         None
     };
@@ -107,4 +130,52 @@ pub fn run_hook(
         session_id.as_deref(),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn captures_opencode_plugin_json_payload() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        let cfg = PhConfig::default();
+        let workdir = tmp.path().join("example-project");
+        // Mirrors the JSON written by `callPhHook` in hooks/opencode/ph-plugin.ts.
+        let payload = serde_json::json!({
+            "tool": "opencode",
+            "prompt": "Explain the capture hook",
+            "response": "It records prompts and responses into redb",
+            "workdir": workdir.display().to_string(),
+            "metadata": "{\"source\":\"plugin\",\"agent\":\"build\",\"model\":\"provider/model\"}",
+        })
+        .to_string();
+
+        run_hook_with_stdin(
+            &store,
+            &cfg,
+            "opencode",
+            None,
+            None,
+            None,
+            &payload,
+            Path::new("/unused/cwd"),
+        )
+        .unwrap();
+
+        let records = store.list_recent(10, None, Some("opencode")).unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.tool, "opencode");
+        assert_eq!(record.project, "example-project");
+        assert_eq!(record.workdir, workdir.display().to_string());
+        assert_eq!(record.prompt, "Explain the capture hook");
+        assert_eq!(
+            record.response,
+            "It records prompts and responses into redb"
+        );
+        assert_eq!(record.session_id, None);
+    }
 }

@@ -1,6 +1,6 @@
 use crate::config::{resolve_sapiens_url, PhConfig};
 use crate::context::build_project_context;
-use crate::db::PhStore;
+use crate::db::{redact_secrets, PhStore};
 use crate::sapiens;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -107,7 +107,8 @@ pub async fn run_mcp_stdio(
                                 "properties": {
                                     "query": { "type": "string" },
                                     "project": { "type": "string" },
-                                    "limit": { "type": "integer" }
+                                    "limit": { "type": "integer" },
+                                    "offset": { "type": "integer" }
                                 },
                                 "required": ["query"]
                             }
@@ -207,8 +208,15 @@ async fn handle_tool_call(
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let project = args.get("project").and_then(|v| v.as_str());
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-            let hits = store.search_memories(query, project, limit)?;
-            serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let page = store.search_memories_page(query, project, offset, limit)?;
+            let payload = json!({
+                "items": page.items,
+                "total_scanned": page.total_scanned,
+                "truncated": page.truncated,
+                "next_offset": page.next_offset,
+            });
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
         }
         "save_memory" => {
             let content = args
@@ -217,6 +225,11 @@ async fn handle_tool_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Missing `content`".to_string())?;
+            let content = if cfg.redact_secrets {
+                redact_secrets(content)
+            } else {
+                content.to_string()
+            };
             let project = args
                 .get("project")
                 .and_then(|v| v.as_str())
@@ -227,7 +240,7 @@ async fn handle_tool_call(
                 .and_then(|v| v.as_str())
                 .unwrap_or("project");
             let sync_status = if cfg.sapiens_auto_sync && resolve_sapiens_url(cfg).is_some() {
-                match sapiens::propose_memory(cfg, content, Some(scope)).await {
+                match sapiens::propose_memory(cfg, &content, Some(scope)).await {
                     Ok(_) => "synced",
                     Err(_) => "pending",
                 }
@@ -235,7 +248,7 @@ async fn handle_tool_call(
                 "local"
             };
             let rec =
-                store.add_memory(project, scope, kind, "normal", content, None, sync_status)?;
+                store.add_memory(project, scope, kind, "normal", &content, None, sync_status)?;
             serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown MCP tool: {}", other)),

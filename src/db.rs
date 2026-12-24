@@ -1,12 +1,21 @@
+use crate::config::PhConfig;
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// Bounded exponential backoff with jitter for redb's single-writer file lock.
+const OPEN_RETRY_BUDGET: Duration = Duration::from_secs(5);
+const OPEN_RETRY_BASE_MS: u64 = 10;
+const OPEN_RETRY_MAX_MS: u64 = 250;
 
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
+const COUNTER_DROPPED_CAPTURES: &str = "dropped_captures";
+const COUNTER_SYNC_FAILURES: &str = "sync_failures";
 const INTERACTIONS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("interactions");
 const HASHES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("capture_hashes");
 const TOKEN_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("token_index");
@@ -43,6 +52,34 @@ pub struct MemoryRecord {
     pub created_at: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub total_scanned: usize,
+    pub truncated: bool,
+    pub next_offset: Option<usize>,
+}
+
+fn page_from_all<T>(mut all: Vec<T>, offset: usize, limit: usize) -> Page<T> {
+    let total_scanned = all.len();
+    let items = if offset >= total_scanned {
+        Vec::new()
+    } else {
+        all.drain(offset..).take(limit).collect()
+    };
+    let next_offset = if limit > 0 && offset + items.len() < total_scanned {
+        Some(offset + items.len())
+    } else {
+        None
+    };
+    Page {
+        items,
+        total_scanned,
+        truncated: next_offset.is_some(),
+        next_offset,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionSummary {
     pub session_id: String,
@@ -59,12 +96,17 @@ pub struct DbStats {
     pub total_memories: usize,
     pub pending_sync: usize,
     pub starred: usize,
+    pub dropped_captures: u64,
+    pub sync_failures: u64,
     pub by_tool: BTreeMap<String, usize>,
     pub by_project: BTreeMap<String, usize>,
 }
 
 pub struct PhStore {
     db: Database,
+    redact_secrets: bool,
+    // 0 = use `redact_secrets`, 1 = disabled override, 2 = enabled override
+    redact_secrets_override: AtomicU8,
 }
 
 pub fn now_secs() -> u64 {
@@ -91,20 +133,159 @@ pub fn compute_capture_hash(tool: &str, workdir: &str, prompt: &str, response: &
     hex
 }
 
-pub fn redact_secrets(input: &str) -> String {
-    let mut out = input.to_string();
-    for prefix in ["sk-", "ghp_", "glpat-", "xoxb-", "AIza"] {
-        while let Some(pos) = out.find(prefix) {
-            let end = out[pos..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-                .map(|rel| pos + rel)
-                .unwrap_or(out.len());
-            if end > pos + prefix.len() + 6 {
-                out.replace_range(pos..end, "[REDACTED]");
-            } else {
-                break;
+const REDACTED: &str = "[REDACTED]";
+
+// (prefix, minimum characters after prefix, require uppercase body)
+const SECRET_PREFIXES: &[(&str, usize, bool)] = &[
+    ("sk-proj-", 16, false),
+    ("github_pat_", 16, false),
+    ("ghp_", 7, false),
+    ("glpat-", 7, false),
+    ("xoxp-", 7, false),
+    ("xoxb-", 7, false),
+    ("xoxr-", 7, false),
+    ("sk-", 7, false),
+    ("AIza", 16, false),
+    ("AKIA", 16, true),
+];
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn scan_token(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && is_token_char(bytes[end]) {
+        end += 1;
+    }
+    end
+}
+
+fn has_boundary_before(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !matches!(bytes[pos - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-')
+}
+
+fn pem_header_end(bytes: &[u8], start: usize) -> Option<usize> {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    const TAIL: &[u8] = b" PRIVATE KEY-----";
+    let tail = bytes.get(start..)?;
+    if !tail.starts_with(BEGIN) {
+        return None;
+    }
+    let search_end = tail.len().min(160);
+    let rel = tail[BEGIN.len()..search_end]
+        .windows(TAIL.len())
+        .position(|w| w == TAIL)?;
+    let end = BEGIN.len() + rel + TAIL.len();
+    if end <= BEGIN.len() + TAIL.len() || tail[..end].contains(&b'\n') {
+        return None;
+    }
+    Some(start + end)
+}
+
+fn pem_block_end(bytes: &[u8], from: usize) -> Option<usize> {
+    const END_START: &[u8] = b"-----END ";
+    const TAIL: &[u8] = b" PRIVATE KEY-----";
+    let tail = bytes.get(from..)?;
+    let mut pos = 0;
+    while let Some(rel) = tail[pos..]
+        .windows(END_START.len())
+        .position(|w| w == END_START)
+    {
+        let start = pos + rel;
+        let rest = &tail[start + END_START.len()..];
+        if let Some(end_rel) = rest.windows(TAIL.len()).position(|w| w == TAIL) {
+            if !rest[..end_rel].contains(&b'\n') {
+                return Some(from + start + END_START.len() + end_rel + TAIL.len());
             }
         }
+        pos = start + 1;
+    }
+    None
+}
+
+fn pem_body_end(bytes: &[u8], from: usize) -> usize {
+    let mut pos = from;
+    while pos < bytes.len() && bytes[pos] != b'\n' {
+        pos += 1;
+    }
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len()
+            && bytes[pos] != b'\n'
+            && (bytes[pos].is_ascii_alphanumeric()
+                || matches!(bytes[pos], b'+' | b'/' | b'=' | b'\r'))
+        {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'\n' {
+            pos += 1;
+            if pos == line_start + 1 {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    pos
+}
+
+pub fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"-----BEGIN ") {
+            if let Some(header_end) = pem_header_end(bytes, i) {
+                let stop = pem_block_end(bytes, header_end)
+                    .unwrap_or_else(|| pem_body_end(bytes, header_end));
+                out.push_str(REDACTED);
+                i = stop;
+                continue;
+            }
+        }
+        if bytes[i..].len() >= 7
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"Bearer ")
+            && has_boundary_before(bytes, i)
+        {
+            let token_end = scan_token(bytes, i + 7);
+            if token_end - (i + 7) >= 8 {
+                out.push_str("Bearer ");
+                out.push_str(REDACTED);
+                i = token_end;
+                continue;
+            }
+        }
+        let mut replaced_prefix = false;
+        for (prefix, min_tail, upper_only) in SECRET_PREFIXES {
+            if !has_boundary_before(bytes, i) || !bytes[i..].starts_with(prefix.as_bytes()) {
+                continue;
+            }
+            let body_start = i + prefix.len();
+            let body_end = scan_token(bytes, body_start);
+            let valid_body = if *upper_only {
+                bytes[body_start..body_end]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            } else {
+                true
+            };
+            if body_end - body_start >= *min_tail && valid_body {
+                out.push_str(REDACTED);
+                i = body_end;
+                replaced_prefix = true;
+            }
+            break;
+        }
+        if replaced_prefix {
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -149,14 +330,50 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+fn is_open_lock_contention(err: &redb::DatabaseError) -> bool {
+    matches!(err, redb::DatabaseError::DatabaseAlreadyOpen)
+        || err.to_string().contains("already open")
+}
+
+fn open_backoff(attempt: u32, seed: &mut u64) -> Duration {
+    let cap = OPEN_RETRY_BASE_MS
+        .saturating_mul(1u64 << attempt.min(5))
+        .min(OPEN_RETRY_MAX_MS);
+    let min = cap / 2;
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    Duration::from_millis(min + *seed % (cap - min + 1))
+}
+
 impl PhStore {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_redaction(path, true)
+    }
+
+    pub fn open_with_config(path: &Path, cfg: &PhConfig) -> Result<Self, String> {
+        Self::open_with_redaction(path, cfg.redact_secrets)
+    }
+
+    fn open_with_redaction(path: &Path, redact_secrets: bool) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
         }
-        let mut last_err = String::new();
-        for attempt in 0..60 {
+        let started = Instant::now();
+        let mut seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ 0x6a09_e667_f3bc_c909;
+        if seed == 0 {
+            seed = 1;
+        }
+        let mut attempts = 0usize;
+        let mut last_err;
+        loop {
+            attempts += 1;
             match Database::create(path) {
                 Ok(db) => {
                     let tx = db.begin_write().map_err(|e| e.to_string())?;
@@ -173,23 +390,57 @@ impl PhStore {
                         let _ = tx.open_table(EMBEDDINGS_TABLE).map_err(|e| e.to_string())?;
                     }
                     tx.commit().map_err(|e| e.to_string())?;
-                    return Ok(Self { db });
+                    return Ok(Self {
+                        db,
+                        redact_secrets,
+                        redact_secrets_override: AtomicU8::new(0),
+                    });
                 }
                 Err(e) => {
                     last_err = e.to_string();
-                    if last_err.contains("already open") && attempt < 59 {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                        continue;
+                    if !is_open_lock_contention(&e) {
+                        return Err(format!(
+                            "Failed to open redb {}: {}",
+                            path.display(),
+                            last_err
+                        ));
                     }
-                    break;
+                    let delay = open_backoff(attempts as u32 - 1, &mut seed);
+                    if started.elapsed().saturating_add(delay) >= OPEN_RETRY_BUDGET {
+                        break;
+                    }
+                    std::thread::sleep(delay);
                 }
             }
         }
         Err(format!(
-            "Failed to open redb {}: {}",
+            "Failed to open redb {} after {} attempts ({:?}): {}",
             path.display(),
+            attempts,
+            started.elapsed(),
             last_err
         ))
+    }
+
+    pub fn set_redact_secrets(&self, enabled: bool) {
+        self.redact_secrets_override
+            .store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    pub fn redact_secrets_enabled(&self) -> bool {
+        match self.redact_secrets_override.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => self.redact_secrets,
+        }
+    }
+
+    fn apply_redaction(&self, text: &str) -> String {
+        if self.redact_secrets_enabled() {
+            redact_secrets(text)
+        } else {
+            text.to_string()
+        }
     }
 
     pub fn record_interaction(
@@ -201,7 +452,9 @@ impl PhStore {
         response: &str,
         session_id: Option<&str>,
     ) -> Result<(u64, bool), String> {
-        let capture_hash = compute_capture_hash(tool, workdir, prompt, response);
+        let prompt = self.apply_redaction(prompt);
+        let response = self.apply_redaction(response);
+        let capture_hash = compute_capture_hash(tool, workdir, &prompt, &response);
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut meta = tx.open_table(META_TABLE).map_err(|e| e.to_string())?;
@@ -225,8 +478,8 @@ impl PhStore {
                 tool: tool.to_string(),
                 project: project.to_string(),
                 workdir: workdir.to_string(),
-                prompt: prompt.to_string(),
-                response: response.to_string(),
+                prompt: prompt.clone(),
+                response: response.clone(),
                 session_id: session_id.map(str::to_string),
                 capture_hash: capture_hash.clone(),
                 starred: false,
@@ -252,14 +505,24 @@ impl PhStore {
                 tokenize(&format!("{} {} {} {}", project, tool, prompt, response))
                     .into_iter()
                     .collect();
-            for tok in unique_tokens {
-                let mut ids: Vec<u64> = match index.get(tok.as_str()).map_err(|e| e.to_string())? {
-                    Some(v) => serde_json::from_str(v.value()).unwrap_or_default(),
-                    None => Vec::new(),
-                };
+            // Stage all affected postings in a single read pass, then write each
+            // postings list once instead of re-reading/re-serializing per token.
+            let mut postings: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+            for entry in index.iter().map_err(|e| e.to_string())? {
+                let (k, v) = entry.map_err(|e| e.to_string())?;
+                if !unique_tokens.contains(k.value()) {
+                    continue;
+                }
+                let mut ids: Vec<u64> = serde_json::from_str(v.value()).unwrap_or_default();
                 if ids.last().copied() != Some(next_id) {
                     ids.push(next_id);
                 }
+                postings.insert(k.value().to_string(), ids);
+            }
+            for tok in &unique_tokens {
+                postings.entry(tok.clone()).or_insert_with(|| vec![next_id]);
+            }
+            for (tok, ids) in postings {
                 let encoded = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
                 index
                     .insert(tok.as_str(), encoded.as_str())
@@ -288,11 +551,23 @@ impl PhStore {
         project_filter: Option<&str>,
         tool_filter: Option<&str>,
     ) -> Result<Vec<Interaction>, String> {
+        Ok(self
+            .list_recent_page(project_filter, tool_filter, 0, limit)?
+            .items)
+    }
+
+    pub fn list_recent_page(
+        &self,
+        project_filter: Option<&str>,
+        tool_filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<Interaction>, String> {
         let tx = self.db.begin_read().map_err(|e| e.to_string())?;
         let table = tx
             .open_table(INTERACTIONS_TABLE)
             .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let mut matches = Vec::new();
         for entry in table.iter().map_err(|e| e.to_string())?.rev() {
             let (_, val) = entry.map_err(|e| e.to_string())?;
             if let Ok(item) = serde_json::from_str::<Interaction>(val.value()) {
@@ -306,13 +581,10 @@ impl PhStore {
                         continue;
                     }
                 }
-                out.push(item);
-                if out.len() >= limit {
-                    break;
-                }
+                matches.push(item);
             }
         }
-        Ok(out)
+        Ok(page_from_all(matches, offset, limit))
     }
 
     pub fn search_interactions(
@@ -431,17 +703,61 @@ impl PhStore {
                 }
             }
         }
-        if dry_run {
+        if dry_run || victims.is_empty() {
             return Ok(victims.len());
         }
+        let victim_ids: BTreeSet<u64> = victims.iter().map(|(id, _)| *id).collect();
+        let mut index_updates: Vec<(String, Option<String>)> = Vec::new();
         {
             let mut table = tx
                 .open_table(INTERACTIONS_TABLE)
                 .map_err(|e| e.to_string())?;
             let mut hashes = tx.open_table(HASHES_TABLE).map_err(|e| e.to_string())?;
+            let index = tx
+                .open_table(TOKEN_INDEX_TABLE)
+                .map_err(|e| e.to_string())?;
+            for entry in index.iter().map_err(|e| e.to_string())? {
+                let (k, v) = entry.map_err(|e| e.to_string())?;
+                let Ok(mut ids) = serde_json::from_str::<Vec<u64>>(v.value()) else {
+                    continue;
+                };
+                let before = ids.len();
+                ids.retain(|id| !victim_ids.contains(id));
+                if ids.len() != before {
+                    let encoded = if ids.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(&ids).map_err(|e| e.to_string())?)
+                    };
+                    index_updates.push((k.value().to_string(), encoded));
+                }
+            }
+            drop(index);
             for (id, hash) in &victims {
                 table.remove(*id).map_err(|e| e.to_string())?;
                 hashes.remove(hash.as_str()).map_err(|e| e.to_string())?;
+            }
+            drop((table, hashes));
+        }
+        {
+            let mut index = tx
+                .open_table(TOKEN_INDEX_TABLE)
+                .map_err(|e| e.to_string())?;
+            for (tok, encoded) in index_updates {
+                match encoded {
+                    Some(encoded) => {
+                        index
+                            .insert(tok.as_str(), encoded.as_str())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    None => {
+                        index.remove(tok.as_str()).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            let mut embeddings = tx.open_table(EMBEDDINGS_TABLE).map_err(|e| e.to_string())?;
+            for id in &victim_ids {
+                embeddings.remove(*id).map_err(|e| e.to_string())?;
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -459,6 +775,7 @@ impl PhStore {
         source_id: Option<u64>,
         hub_sync_status: &str,
     ) -> Result<MemoryRecord, String> {
+        let content = self.apply_redaction(content);
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         let record;
         {
@@ -477,7 +794,7 @@ impl PhStore {
                 scope: scope.to_string(),
                 kind: kind.to_string(),
                 sensitivity: sensitivity.to_string(),
-                content: content.to_string(),
+                content,
                 source_id,
                 hub_sync_status: hub_sync_status.to_string(),
                 forgotten: false,
@@ -499,9 +816,21 @@ impl PhStore {
         include_forgotten: bool,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, String> {
+        Ok(self
+            .list_memories_page(project_filter, include_forgotten, 0, limit)?
+            .items)
+    }
+
+    pub fn list_memories_page(
+        &self,
+        project_filter: Option<&str>,
+        include_forgotten: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<MemoryRecord>, String> {
         let tx = self.db.begin_read().map_err(|e| e.to_string())?;
         let table = tx.open_table(MEMORIES_TABLE).map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let mut matches = Vec::new();
         for entry in table.iter().map_err(|e| e.to_string())?.rev() {
             let (_, val) = entry.map_err(|e| e.to_string())?;
             if let Ok(rec) = serde_json::from_str::<MemoryRecord>(val.value()) {
@@ -513,13 +842,10 @@ impl PhStore {
                         continue;
                     }
                 }
-                out.push(rec);
-                if out.len() >= limit {
-                    break;
-                }
+                matches.push(rec);
             }
         }
-        Ok(out)
+        Ok(page_from_all(matches, offset, limit))
     }
 
     pub fn search_memories(
@@ -528,10 +854,27 @@ impl PhStore {
         project_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, String> {
+        Ok(self
+            .search_memories_page(query, project_filter, 0, 1000)?
+            .items
+            .into_iter()
+            .take(limit)
+            .collect())
+    }
+
+    pub fn search_memories_page(
+        &self,
+        query: &str,
+        project_filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<MemoryRecord>, String> {
         let q_tokens = tokenize(query);
-        let all = self.list_memories(project_filter, false, 1000)?;
+        let all = self
+            .list_memories_page(project_filter, false, 0, usize::MAX)?
+            .items;
         if q_tokens.is_empty() {
-            return Ok(all.into_iter().take(limit).collect());
+            return Ok(page_from_all(all, offset, limit));
         }
         let mut scored: Vec<(usize, MemoryRecord)> = all
             .into_iter()
@@ -546,7 +889,11 @@ impl PhStore {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
-        Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
+        Ok(page_from_all(
+            scored.into_iter().map(|(_, m)| m).collect(),
+            offset,
+            limit,
+        ))
     }
 
     pub fn set_memory_forgotten(&self, id: u64, forgotten: bool) -> Result<bool, String> {
@@ -588,11 +935,26 @@ impl PhStore {
     }
 
     pub fn pending_memories(&self) -> Result<Vec<MemoryRecord>, String> {
-        let all = self.list_memories(None, false, 1000)?;
-        Ok(all
-            .into_iter()
-            .filter(|m| m.hub_sync_status == "pending")
-            .collect())
+        Ok(self.pending_memories_page(0, 1000)?.items)
+    }
+
+    pub fn pending_memories_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<MemoryRecord>, String> {
+        let tx = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = tx.open_table(MEMORIES_TABLE).map_err(|e| e.to_string())?;
+        let mut pending = Vec::new();
+        for entry in table.iter().map_err(|e| e.to_string())?.rev() {
+            let (_, val) = entry.map_err(|e| e.to_string())?;
+            if let Ok(rec) = serde_json::from_str::<MemoryRecord>(val.value()) {
+                if !rec.forgotten && rec.hub_sync_status == "pending" {
+                    pending.push(rec);
+                }
+            }
+        }
+        Ok(page_from_all(pending, offset, limit))
     }
 
     pub fn get_memory(&self, id: u64) -> Result<Option<MemoryRecord>, String> {
@@ -713,33 +1075,63 @@ impl PhStore {
         limit: usize,
         project_filter: Option<&str>,
     ) -> Result<Vec<SessionSummary>, String> {
-        let all = self.list_recent(2000, project_filter, None)?;
-        let mut map: HashMap<String, SessionSummary> = HashMap::new();
+        Ok(self
+            .list_sessions_page(project_filter, 0, 2000)?
+            .items
+            .into_iter()
+            .take(limit)
+            .collect())
+    }
+
+    pub fn list_sessions_page(
+        &self,
+        project_filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<SessionSummary>, String> {
+        let all = self
+            .list_recent_page(project_filter, None, 0, usize::MAX)?
+            .items;
+        let mut map: HashMap<String, (u64, SessionSummary)> = HashMap::new();
         for it in all {
             let sid = it
                 .session_id
                 .clone()
                 .unwrap_or_else(|| format!("unsessioned-{}", it.id));
+            let newest_id = it.id;
             map.entry(sid.clone())
-                .and_modify(|s| {
+                .and_modify(|(_, s)| {
                     s.count += 1;
                     if it.created_at >= s.latest_at {
                         s.latest_at = it.created_at;
                         s.latest_prompt = it.prompt.clone();
                     }
                 })
-                .or_insert_with(|| SessionSummary {
-                    session_id: sid,
-                    tool: it.tool,
-                    project: it.project,
-                    count: 1,
-                    latest_at: it.created_at,
-                    latest_prompt: it.prompt,
+                .or_insert_with(|| {
+                    (
+                        newest_id,
+                        SessionSummary {
+                            session_id: sid,
+                            tool: it.tool,
+                            project: it.project,
+                            count: 1,
+                            latest_at: it.created_at,
+                            latest_prompt: it.prompt,
+                        },
+                    )
                 });
         }
-        let mut out: Vec<SessionSummary> = map.into_values().collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.latest_at));
-        Ok(out.into_iter().take(limit).collect())
+        let mut out: Vec<(u64, SessionSummary)> = map.into_values().collect();
+        out.sort_by(|a, b| {
+            b.1.latest_at
+                .cmp(&a.1.latest_at)
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        Ok(page_from_all(
+            out.into_iter().map(|(_, s)| s).collect(),
+            offset,
+            limit,
+        ))
     }
 
     pub fn compact(&mut self) -> Result<bool, String> {
@@ -792,12 +1184,40 @@ impl PhStore {
         Ok(true)
     }
 
+    pub fn increment_meta_counter(&self, key: &str) -> Result<u64, String> {
+        let tx = self.db.begin_write().map_err(|e| e.to_string())?;
+        let next = {
+            let mut meta = tx.open_table(META_TABLE).map_err(|e| e.to_string())?;
+            let current = meta
+                .get(key)
+                .map_err(|e| e.to_string())?
+                .map(|g| g.value())
+                .unwrap_or(0);
+            let next = current.saturating_add(1);
+            meta.insert(key, next).map_err(|e| e.to_string())?;
+            next
+        };
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
+    pub fn record_dropped_capture(&self) -> Result<u64, String> {
+        self.increment_meta_counter(COUNTER_DROPPED_CAPTURES)
+    }
+
+    pub fn record_sync_failure(&self) -> Result<u64, String> {
+        self.increment_meta_counter(COUNTER_SYNC_FAILURES)
+    }
+
     pub fn stats(&self) -> Result<DbStats, String> {
         let tx = self.db.begin_read().map_err(|e| e.to_string())?;
+        let meta = tx.open_table(META_TABLE).map_err(|e| e.to_string())?;
         let interactions = tx
             .open_table(INTERACTIONS_TABLE)
             .map_err(|e| e.to_string())?;
         let memories = tx.open_table(MEMORIES_TABLE).map_err(|e| e.to_string())?;
+        let counter =
+            |key: &str| -> u64 { meta.get(key).ok().flatten().map(|g| g.value()).unwrap_or(0) };
 
         let mut total_interactions = 0usize;
         let mut starred = 0usize;
@@ -835,6 +1255,8 @@ impl PhStore {
             total_memories,
             pending_sync,
             starred,
+            dropped_captures: counter(COUNTER_DROPPED_CAPTURES),
+            sync_failures: counter(COUNTER_SYNC_FAILURES),
             by_tool,
             by_project,
         })
@@ -902,6 +1324,61 @@ mod tests {
 
         store.set_memory_forgotten(m.id, false).unwrap();
         assert_eq!(store.list_memories(None, false, 10).unwrap().len(), 1);
+
+        // Paginate past the legacy 1000 cap with explicit truncation metadata.
+        for i in 0..1005 {
+            store
+                .add_memory(
+                    "ph",
+                    "project",
+                    "decision",
+                    "normal",
+                    &format!("bulk memory {i}"),
+                    None,
+                    "pending",
+                )
+                .unwrap();
+        }
+        assert_eq!(store.pending_memories().unwrap().len(), 1000);
+
+        let first = store.pending_memories_page(0, 1000).unwrap();
+        assert_eq!(first.total_scanned, 1005);
+        assert_eq!(first.items.len(), 1000);
+        assert!(first.truncated);
+        assert_eq!(first.next_offset, Some(1000));
+
+        let second = store
+            .pending_memories_page(first.next_offset.unwrap(), 1000)
+            .unwrap();
+        assert_eq!(second.total_scanned, 1005);
+        assert_eq!(second.items.len(), 5);
+        assert!(!second.truncated);
+        assert_eq!(second.next_offset, None);
+
+        let listed = store.list_memories_page(None, false, 1000, 1000).unwrap();
+        assert_eq!(listed.total_scanned, 1006);
+        assert_eq!(listed.items.len(), 6);
+        assert!(!listed.truncated);
+        assert_eq!(listed.next_offset, None);
+    }
+
+    #[test]
+    fn records_dropped_capture_and_sync_failure_counters_in_meta() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("ph.redb");
+        {
+            let store = PhStore::open(&path).unwrap();
+            assert_eq!(store.stats().unwrap().dropped_captures, 0);
+            assert_eq!(store.stats().unwrap().sync_failures, 0);
+            assert_eq!(store.record_dropped_capture().unwrap(), 1);
+            assert_eq!(store.record_dropped_capture().unwrap(), 2);
+            assert_eq!(store.record_sync_failure().unwrap(), 1);
+        }
+        // Counters survive reopen.
+        let store = PhStore::open(&path).unwrap();
+        let st = store.stats().unwrap();
+        assert_eq!(st.dropped_captures, 2);
+        assert_eq!(st.sync_failures, 1);
     }
 
     #[test]
@@ -945,6 +1422,284 @@ mod tests {
         assert!(clean.contains("gh=[REDACTED]"));
         assert!(clean.contains("short=sk-12"));
         assert!(clean.contains("sha=deadbeef"));
+        assert_eq!(redact_secrets(&clean), clean);
+
+        let extra = concat!(
+            "openai=sk-proj-abcdef1234567890abcdef ",
+            "github=github_pat_11ABCDEFG0123456789abcdef ",
+            "slackp=xoxp-1234567890abcdef ",
+            "slackb=xoxb-1234567890abcdef ",
+            "slackr=xoxr-1234567890abcdef ",
+            "google=AIzaSyA1234567890abcdef1234567890abcdef ",
+            "aws=AKIAIOSFODNN7EXAMPLE ",
+            "auth=Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U ",
+            "pem=-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\n-----END RSA PRIVATE KEY-----\n",
+            "plain=hello_world normal-token akiab short=AKIA"
+        );
+        let cleaned = redact_secrets(extra);
+        for secret in [
+            "sk-proj-abcdef1234567890abcdef",
+            "github_pat_11ABCDEFG0123456789abcdef",
+            "xoxp-1234567890abcdef",
+            "xoxb-1234567890abcdef",
+            "xoxr-1234567890abcdef",
+            "AIzaSyA1234567890abcdef1234567890abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "MIIEpAIBAAKCAQEA1234567890",
+            "BEGIN RSA PRIVATE KEY",
+        ] {
+            assert!(!cleaned.contains(secret), "leaked {secret}");
+        }
+        assert_eq!(cleaned.matches("[REDACTED]").count(), 9);
+        assert!(cleaned.contains("auth=Bearer [REDACTED]"));
+        assert!(cleaned.contains("plain=hello_world normal-token akiab short=AKIA"));
+        assert_eq!(
+            redact_secrets(&cleaned),
+            cleaned,
+            "redaction must be idempotent"
+        );
+    }
+
+    #[test]
+    fn store_redacts_at_boundary_and_hashes_redacted_text() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        let secret = "sk-proj-abcdef1234567890abcdef";
+
+        let (id, inserted) = store
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                &format!("token={secret}"),
+                "ok",
+                None,
+            )
+            .unwrap();
+        assert!(inserted);
+        let saved = store.get_interaction(id).unwrap().unwrap();
+        assert_eq!(saved.prompt, "token=[REDACTED]");
+        assert_eq!(
+            saved.capture_hash,
+            compute_capture_hash("claude", "/tmp/ph", "token=[REDACTED]", "ok")
+        );
+
+        // Adapter-pre-redacted input deduplicates against raw-secret input
+        let (id2, inserted2) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "token=[REDACTED]", "ok", None)
+            .unwrap();
+        assert!(!inserted2);
+        assert_eq!(id, id2);
+
+        let mem = store
+            .add_memory(
+                "ph",
+                "project",
+                "decision",
+                "normal",
+                &format!("use {secret}"),
+                None,
+                "pending",
+            )
+            .unwrap();
+        assert_eq!(mem.content, "use [REDACTED]");
+        assert_eq!(
+            store.list_memories(None, false, 10).unwrap()[0].content,
+            "use [REDACTED]"
+        );
+
+        store.set_redact_secrets(false);
+        let (id3, inserted3) = store
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                &format!("token={secret}"),
+                "ok",
+                None,
+            )
+            .unwrap();
+        assert!(inserted3);
+        assert!(store
+            .get_interaction(id3)
+            .unwrap()
+            .unwrap()
+            .prompt
+            .contains(secret));
+    }
+
+    #[test]
+    fn open_with_config_governs_boundary_redaction() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("ph.redb");
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+
+        let off = PhStore::open_with_config(
+            &path,
+            &PhConfig {
+                redact_secrets: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!off.redact_secrets_enabled());
+        let (id, _) = off
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                &format!("key={secret}"),
+                "ok",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            off.get_interaction(id).unwrap().unwrap().prompt,
+            format!("key={secret}")
+        );
+        drop(off);
+
+        let on = PhStore::open_with_config(&path, &PhConfig::default()).unwrap();
+        assert!(on.redact_secrets_enabled());
+        let (id2, inserted2) = on
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                &format!("key={secret}"),
+                "ok",
+                None,
+            )
+            .unwrap();
+        assert!(inserted2);
+        assert_eq!(
+            on.get_interaction(id2).unwrap().unwrap().prompt,
+            "key=[REDACTED]"
+        );
+
+        let mem = on
+            .add_memory(
+                "ph",
+                "project",
+                "decision",
+                "normal",
+                &format!("key={secret}"),
+                None,
+                "pending",
+            )
+            .unwrap();
+        assert_eq!(mem.content, "key=[REDACTED]");
+    }
+
+    #[test]
+    fn store_redaction_covers_token_index_and_is_idempotent() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        let secret = "github_pat_11ABCDEFG0123456789abcdef";
+        let bearer_token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0";
+
+        let (id, inserted) = store
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                &format!("token={secret} auth=Bearer {bearer_token}"),
+                "pre-redacted token=[REDACTED] auth=Bearer [REDACTED]",
+                None,
+            )
+            .unwrap();
+        assert!(inserted);
+        let expected_prompt = "token=[REDACTED] auth=Bearer [REDACTED]";
+        let expected_response = "pre-redacted token=[REDACTED] auth=Bearer [REDACTED]";
+        let saved = store.get_interaction(id).unwrap().unwrap();
+        assert_eq!(saved.prompt, expected_prompt);
+        assert_eq!(saved.response, expected_response);
+        assert_eq!(
+            saved.capture_hash,
+            compute_capture_hash("claude", "/tmp/ph", expected_prompt, expected_response)
+        );
+
+        let mem = store
+            .add_memory(
+                "ph",
+                "project",
+                "decision",
+                "normal",
+                &format!("token=[REDACTED] and {secret}"),
+                None,
+                "pending",
+            )
+            .unwrap();
+        assert_eq!(mem.content, "token=[REDACTED] and [REDACTED]");
+
+        let tx = store.db.begin_read().unwrap();
+        let interactions = tx.open_table(INTERACTIONS_TABLE).unwrap();
+        let memories = tx.open_table(MEMORIES_TABLE).unwrap();
+        let index = tx.open_table(TOKEN_INDEX_TABLE).unwrap();
+        let hashes = tx.open_table(HASHES_TABLE).unwrap();
+        for entry in interactions.iter().unwrap() {
+            let (_, v) = entry.unwrap();
+            assert!(!v.value().contains("github_pat_"));
+            assert!(!v.value().contains(bearer_token));
+        }
+        for entry in memories.iter().unwrap() {
+            let (_, v) = entry.unwrap();
+            assert!(!v.value().contains("github_pat_"));
+            assert!(v.value().contains("token=[REDACTED]"));
+        }
+        for entry in index.iter().unwrap() {
+            let (k, _) = entry.unwrap();
+            let tok = k.value();
+            assert!(!tok.contains("github_pat_"), "leaked token {tok}");
+            assert!(!tok.contains(bearer_token), "leaked token {tok}");
+            assert!(tok != "github_pat", "leaked token {tok}");
+        }
+        assert_eq!(
+            hashes
+                .get(saved.capture_hash.as_str())
+                .unwrap()
+                .unwrap()
+                .value(),
+            id
+        );
+        drop((interactions, memories, index, hashes, tx));
+
+        let (id2, inserted2) = store
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                expected_prompt,
+                expected_response,
+                None,
+            )
+            .unwrap();
+        assert!(!inserted2);
+        assert_eq!(id, id2);
+
+        store.set_redact_secrets(false);
+        let unredacted = store
+            .add_memory(
+                "ph",
+                "project",
+                "decision",
+                "normal",
+                &format!("key={secret}"),
+                None,
+                "pending",
+            )
+            .unwrap();
+        assert_eq!(unredacted.content, format!("key={secret}"));
+    }
+
+    #[test]
+    fn redaction_preserves_non_secrets_and_boundaries() {
+        let ordinary =
+            "prefix_akiab short=AKIA1234567890abc token=sk-12 word=xoxb-short bearer Bearer abc";
+        assert_eq!(redact_secrets(ordinary), ordinary);
+        let embedded = "not_sk-1234567890abcdef myAKIAIOSFODNN7EXAMPLE";
+        assert_eq!(redact_secrets(embedded), embedded);
     }
 
     #[test]
@@ -982,5 +1737,239 @@ mod tests {
         assert_eq!(store.cleanup_older_than(1, true).unwrap(), 0);
         assert!(store.get_interaction(id3).unwrap().is_some());
         let _ = store.compact().unwrap();
+    }
+
+    #[test]
+    fn cleanup_removes_orphan_postings_and_embeddings() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        let (old_id, _) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "alpha unique", "ok", None)
+            .unwrap();
+        let (keep_id, _) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "alpha shared", "ok", None)
+            .unwrap();
+        store.store_embedding(old_id, &[0.1, 0.2]).unwrap();
+        store.store_embedding(keep_id, &[0.3, 0.4]).unwrap();
+
+        let tx = store.db.begin_write().unwrap();
+        let mut table = tx.open_table(INTERACTIONS_TABLE).unwrap();
+        let mut item: Interaction =
+            serde_json::from_str(table.get(old_id).unwrap().unwrap().value()).unwrap();
+        item.created_at = now_secs().saturating_sub(10 * 86_400);
+        let encoded = serde_json::to_string(&item).unwrap();
+        table.insert(old_id, encoded.as_str()).unwrap();
+        drop(table);
+        tx.commit().unwrap();
+
+        assert_eq!(store.cleanup_older_than(1, false).unwrap(), 1);
+        assert!(store.get_interaction(old_id).unwrap().is_none());
+        assert!(store.get_interaction(keep_id).unwrap().is_some());
+        assert!(!store.has_embedding(old_id).unwrap());
+        assert!(store.has_embedding(keep_id).unwrap());
+
+        let tx = store.db.begin_read().unwrap();
+        let index = tx.open_table(TOKEN_INDEX_TABLE).unwrap();
+        let embeddings = tx.open_table(EMBEDDINGS_TABLE).unwrap();
+        let mut postings: Vec<u64> = Vec::new();
+        for entry in index.iter().unwrap() {
+            let (_, v) = entry.unwrap();
+            let ids: Vec<u64> = serde_json::from_str(v.value()).unwrap();
+            assert!(!ids.contains(&old_id), "orphan posting for {old_id}");
+            postings.extend(ids);
+        }
+        assert!(postings.contains(&keep_id));
+        assert_eq!(embeddings.iter().unwrap().count(), 1);
+        drop((index, embeddings, tx));
+
+        let hits = store.search_interactions("shared", None, None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, keep_id);
+        let (new_id, inserted) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "alpha unique", "ok", None)
+            .unwrap();
+        assert!(inserted);
+        let hits = store.search_interactions("unique", None, None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, new_id);
+    }
+
+    #[test]
+    fn open_retries_lock_contention_with_backoff() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("ph.redb");
+        let holder = Database::create(&path).unwrap();
+        assert!(matches!(
+            Database::create(&path),
+            Err(redb::DatabaseError::DatabaseAlreadyOpen)
+        ));
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(holder);
+        });
+        let store = PhStore::open(&path).unwrap();
+        release.join().unwrap();
+
+        let (id, inserted) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "open retry", "ok", None)
+            .unwrap();
+        assert!(inserted);
+        assert!(store.get_interaction(id).unwrap().is_some());
+    }
+
+    #[test]
+    fn open_fails_fast_on_non_contention_errors() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("not_a_file");
+        fs::create_dir(&dir).unwrap();
+        let err = match PhStore::open(&dir) {
+            Ok(_) => panic!("expected open to fail on a directory path"),
+            Err(e) => e,
+        };
+        assert!(err.contains("Failed to open redb"), "{}", err);
+        assert!(!err.contains("after"), "{}", err);
+    }
+
+    #[test]
+    fn page_reports_truncation_and_paginates_memories_past_legacy_cap() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        for i in 0..1005 {
+            store
+                .add_memory(
+                    "ph",
+                    "project",
+                    "decision",
+                    "normal",
+                    &format!("memory {i}"),
+                    None,
+                    "pending",
+                )
+                .unwrap();
+        }
+
+        let first = store
+            .list_memories_page(Some("ph"), false, 0, 1000)
+            .unwrap();
+        assert_eq!(first.total_scanned, 1005);
+        assert_eq!(first.items.len(), 1000);
+        assert!(first.truncated);
+        assert_eq!(first.next_offset, Some(1000));
+
+        let tail = store
+            .list_memories_page(Some("ph"), false, first.next_offset.unwrap(), 1000)
+            .unwrap();
+        assert_eq!(tail.total_scanned, 1005);
+        assert_eq!(tail.items.len(), 5);
+        assert!(!tail.truncated);
+        assert_eq!(tail.next_offset, None);
+        assert_eq!(tail.items[0].id, 5);
+        assert_eq!(tail.items[4].id, 1);
+
+        // Legacy adapters still expose their 1000-row cap.
+        assert_eq!(store.pending_memories().unwrap().len(), 1000);
+        assert_eq!(
+            store
+                .search_memories("memory", Some("ph"), 10)
+                .unwrap()
+                .len(),
+            10
+        );
+
+        let pending = store.pending_memories_page(1000, 10).unwrap();
+        assert_eq!(pending.total_scanned, 1005);
+        assert_eq!(pending.items.len(), 5);
+        assert!(!pending.truncated);
+        assert_eq!(pending.next_offset, None);
+
+        let search_head = store
+            .search_memories_page("memory", Some("ph"), 0, 1000)
+            .unwrap();
+        assert_eq!(search_head.total_scanned, 1005);
+        assert_eq!(search_head.items.len(), 1000);
+        assert!(search_head.truncated);
+        assert_eq!(search_head.next_offset, Some(1000));
+
+        let search = store
+            .search_memories_page("memory", Some("ph"), 1000, 50)
+            .unwrap();
+        assert_eq!(search.total_scanned, 1005);
+        assert_eq!(search.items.len(), 5);
+        assert!(!search.truncated);
+        assert_eq!(search.next_offset, None);
+
+        let past_end = store
+            .list_memories_page(Some("ph"), false, 1005, 10)
+            .unwrap();
+        assert!(past_end.items.is_empty());
+        assert_eq!(past_end.total_scanned, 1005);
+        assert!(!past_end.truncated);
+        assert_eq!(past_end.next_offset, None);
+    }
+
+    #[test]
+    fn page_paginates_interactions_and_sessions_past_legacy_cap() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        for i in 0..2005 {
+            let sid = (i < 5).then(|| format!("s-{i}"));
+            store
+                .record_interaction(
+                    "claude",
+                    "ph",
+                    "/tmp/ph",
+                    &format!("turn {i}"),
+                    "ok",
+                    sid.as_deref(),
+                )
+                .unwrap();
+        }
+
+        let first = store.list_recent_page(None, None, 1990, 10).unwrap();
+        assert_eq!(first.total_scanned, 2005);
+        assert_eq!(first.items.len(), 10);
+        assert!(first.truncated);
+        assert_eq!(first.next_offset, Some(2000));
+
+        let tail = store
+            .list_recent_page(None, None, first.next_offset.unwrap(), 10)
+            .unwrap();
+        assert_eq!(tail.total_scanned, 2005);
+        assert_eq!(tail.items.len(), 5);
+        assert!(!tail.truncated);
+        assert_eq!(tail.next_offset, None);
+        assert_eq!(tail.items[0].id, 5);
+        assert_eq!(tail.items[4].id, 1);
+
+        let first_sessions = store.list_sessions_page(None, 0, 2000).unwrap();
+        assert_eq!(first_sessions.total_scanned, 2005);
+        assert_eq!(first_sessions.items.len(), 2000);
+        assert!(first_sessions.truncated);
+        assert_eq!(first_sessions.next_offset, Some(2000));
+
+        let tail_sessions = store
+            .list_sessions_page(None, first_sessions.next_offset.unwrap(), 10)
+            .unwrap();
+        assert_eq!(tail_sessions.total_scanned, 2005);
+        assert_eq!(tail_sessions.items.len(), 5);
+        assert!(!tail_sessions.truncated);
+        assert_eq!(tail_sessions.next_offset, None);
+
+        let mut ids: BTreeSet<String> = first_sessions
+            .items
+            .iter()
+            .chain(tail_sessions.items.iter())
+            .map(|s| s.session_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2005);
+        for i in 0..5 {
+            assert!(ids.remove(&format!("s-{i}")));
+        }
+        assert_eq!(ids.len(), 2000);
+
+        // Legacy adapters keep their caps on total returned rows.
+        assert_eq!(store.list_sessions(10, None).unwrap().len(), 10);
+        assert_eq!(store.list_sessions(3000, None).unwrap().len(), 2000);
     }
 }

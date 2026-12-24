@@ -12,7 +12,12 @@ pub struct PhConfig {
     pub model: String,
     #[serde(default)]
     pub embed_model: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "api_key",
+        skip_serializing,
+        deserialize_with = "deserialize_legacy_secret"
+    )]
     pub api_key: Option<String>,
     #[serde(default)]
     pub db_path: Option<String>,
@@ -22,7 +27,12 @@ pub struct PhConfig {
     pub sapiens_url: Option<String>,
     #[serde(default)]
     pub sapiens_scope: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "sapiens_token",
+        skip_serializing,
+        deserialize_with = "deserialize_legacy_secret"
+    )]
     pub sapiens_token: Option<String>,
     #[serde(default = "default_true")]
     pub sapiens_auto_sync: bool,
@@ -40,6 +50,21 @@ fn default_model() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn legacy_secret_warning() -> &'static str {
+    "Warning: api_key/sapiens_token in config.json are deprecated and will not be saved again; set PH_API_KEY / PH_SAPIENS_TOKEN in your environment instead."
+}
+
+fn deserialize_legacy_secret<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<String>::deserialize(deserializer)?;
+    if val.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        eprintln!("{}", legacy_secret_warning().yellow());
+    }
+    Ok(val)
 }
 
 impl Default for PhConfig {
@@ -150,6 +175,48 @@ pub fn resolve_sapiens_scope(cfg: &PhConfig) -> String {
         .unwrap_or_else(|| "personal".to_string())
 }
 
+fn hex_digit(nibble: u8) -> char {
+    if nibble < 10 {
+        (b'0' + nibble) as char
+    } else {
+        (b'A' + nibble - 10) as char
+    }
+}
+
+/// Encode every byte outside the RFC 3986 unreserved set as `%XX`.
+/// Strict encoding keeps spaces, slashes, `&`, `?`, `#` and commas from
+/// changing URL structure, with no external dependency.
+fn percent_encode_unreserved(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push('%');
+            encoded.push(hex_digit(b >> 4));
+            encoded.push(hex_digit(b & 0x0f));
+        }
+    }
+    encoded
+}
+
+pub fn percent_encode_query_component(input: &str) -> String {
+    percent_encode_unreserved(input)
+}
+
+pub fn percent_encode_path_segment(input: &str) -> String {
+    percent_encode_unreserved(input)
+}
+
+pub fn join_url(base: &str, path: &str) -> String {
+    let suffix = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{}", path)
+    };
+    format!("{}{}", base.trim_end_matches('/'), suffix)
+}
+
 pub fn print_version(cfg: &PhConfig, home: &Path) {
     let db_path = resolve_db_path(cfg, home);
     let sapiens_badge = if !cfg.sapiens_enabled {
@@ -216,6 +283,90 @@ mod tests {
         assert_eq!(
             resolve_db_path(&cfg, tmp.path()),
             PathBuf::from("/tmp/custom-ph.redb")
+        );
+    }
+
+    #[test]
+    fn never_serializes_secrets_and_loads_legacy_config() {
+        let tmp = tempdir().unwrap();
+        let legacy = r#"{
+            "endpoint": "http://localhost:8000/v1",
+            "apiKey": "legacy-api-key",
+            "sapiensToken": "legacy-sapiens-token",
+            "sapiensEnabled": true
+        }"#;
+        let path = tmp.path().join("config.json");
+        fs::write(&path, legacy).unwrap();
+
+        let cfg = load_config_from(tmp.path());
+        assert_eq!(cfg.api_key.as_deref(), Some("legacy-api-key"));
+        assert_eq!(cfg.sapiens_token.as_deref(), Some("legacy-sapiens-token"));
+        assert!(legacy_secret_warning().contains("PH_API_KEY"));
+        assert!(legacy_secret_warning().contains("PH_SAPIENS_TOKEN"));
+
+        let snake: PhConfig =
+            serde_json::from_str(r#"{"api_key":"snake-key","sapiens_token":"snake-token"}"#)
+                .unwrap();
+        assert_eq!(snake.api_key.as_deref(), Some("snake-key"));
+        assert_eq!(snake.sapiens_token.as_deref(), Some("snake-token"));
+
+        save_config_to(tmp.path(), &cfg).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("legacy-api-key"));
+        assert!(!raw.contains("legacy-sapiens-token"));
+        assert!(!raw.contains("api_key"));
+        assert!(!raw.contains("sapiens_token"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let reloaded = load_config_from(tmp.path());
+        assert_eq!(reloaded.api_key, None);
+        assert_eq!(reloaded.sapiens_token, None);
+        assert_eq!(reloaded.endpoint, "http://localhost:8000/v1");
+    }
+
+    #[test]
+    fn percent_encodes_query_components_and_path_segments() {
+        assert_eq!(
+            percent_encode_query_component("work & life/team"),
+            "work%20%26%20life%2Fteam"
+        );
+        assert_eq!(
+            percent_encode_path_segment("identity/full name&alias"),
+            "identity%2Ffull%20name%26alias"
+        );
+        assert_eq!(
+            percent_encode_query_component("a,b?c#d=+~._-"),
+            "a%2Cb%3Fc%23d%3D%2B~._-"
+        );
+        assert_eq!(
+            percent_encode_path_segment("identity.full_name"),
+            "identity.full_name"
+        );
+        assert_eq!(percent_encode_query_component("café"), "caf%C3%A9");
+    }
+
+    #[test]
+    fn joins_sapiens_base_and_path_without_duplicate_slashes() {
+        assert_eq!(
+            join_url(
+                "http://localhost:8787/",
+                "/v1/facts/canonical?scope=personal"
+            ),
+            "http://localhost:8787/v1/facts/canonical?scope=personal"
+        );
+        assert_eq!(
+            join_url("http://localhost:8787///", "v1/live"),
+            "http://localhost:8787/v1/live"
+        );
+        assert_eq!(
+            join_url("http://localhost:8787/api", "/live"),
+            "http://localhost:8787/api/live"
         );
     }
 }

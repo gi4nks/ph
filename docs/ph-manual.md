@@ -7,6 +7,7 @@
 - `ph version` — Print version, active model & endpoint, database path, and Sapiens status.
 - `ph config` / `ph settings` — Print resolved configuration.
 - `ph config set <key> <value>` / `ph settings set <key> <value>` — Update unified keys (aligned with `lens`): `llm_endpoint` (`endpoint`), `llm_model` (`model`), `llm_embed_model` (`embed_model`), `llm_api_key` (`api_key`), `storage_db_path` (`db_path`), `security_redact_secrets` (`redact_secrets`), `sapiens_enabled`, `sapiens_auto_sync`, `sapiens_url`, `sapiens_scope`, `sapiens_token`.
+- Credentials are **env-first** and never written to `config.json`: set `PH_API_KEY` (or `OPENAI_API_KEY`) and `PH_SAPIENS_TOKEN` (or `SAPIENS_TOKEN`) in your environment instead of `ph config set llm_api_key` / `sapiens_token`. Legacy `apiKey` / `sapiensToken` entries in an existing `config.json` still load as a fallback with a deprecation warning, but are not re-saved. `config.json` keeps mode `0600`, and Sapiens scopes and canonical fact keys are percent-encoded in URLs.
 
 ### Environment Variables
 
@@ -14,10 +15,10 @@
 |---|---|
 | `PH_HOME` | Override config & data directory (default `~/.ph`) |
 | `PH_DB` | Override database file path (default `~/.ph/ph.redb`) |
-| `PH_API_KEY` / `OPENAI_API_KEY` | OpenAI-compatible API key |
-| `PH_SAPIENS_URL` / `SAPIENS_URL` | Override Sapiens base URL (when `sapiens_enabled` is true) |
-| `PH_SAPIENS_TOKEN` / `SAPIENS_TOKEN` | Override Sapiens bearer token |
-| `PH_SAPIENS_SCOPE` | Override Sapiens scope (default `personal`) |
+| `PH_API_KEY` / `OPENAI_API_KEY` | OpenAI-compatible API key (`PH_API_KEY` wins; both override `config.json`) |
+| `PH_SAPIENS_URL` / `SAPIENS_URL` | Override Sapiens base URL (when `sapiens_enabled` is true; `PH_SAPIENS_URL` wins) |
+| `PH_SAPIENS_TOKEN` / `SAPIENS_TOKEN` | Override Sapiens bearer token (`PH_SAPIENS_TOKEN` wins; both override `config.json`) |
+| `PH_SAPIENS_SCOPE` | Override Sapiens scope (default `personal`; percent-encoded in requests) |
 
 ## Capture & Import
 
