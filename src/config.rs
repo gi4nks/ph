@@ -12,7 +12,12 @@ pub struct PhConfig {
     pub model: String,
     #[serde(default)]
     pub embed_model: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "api_key",
+        skip_serializing,
+        deserialize_with = "deserialize_legacy_secret"
+    )]
     pub api_key: Option<String>,
     #[serde(default)]
     pub db_path: Option<String>,
@@ -22,7 +27,12 @@ pub struct PhConfig {
     pub sapiens_url: Option<String>,
     #[serde(default)]
     pub sapiens_scope: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "sapiens_token",
+        skip_serializing,
+        deserialize_with = "deserialize_legacy_secret"
+    )]
     pub sapiens_token: Option<String>,
     #[serde(default = "default_true")]
     pub sapiens_auto_sync: bool,
@@ -40,6 +50,21 @@ fn default_model() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn legacy_secret_warning() -> &'static str {
+    "Warning: api_key/sapiens_token in config.json are deprecated and will not be saved again; set PH_API_KEY / PH_SAPIENS_TOKEN in your environment instead."
+}
+
+fn deserialize_legacy_secret<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<String>::deserialize(deserializer)?;
+    if val.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        eprintln!("{}", legacy_secret_warning().yellow());
+    }
+    Ok(val)
 }
 
 impl Default for PhConfig {
@@ -217,5 +242,49 @@ mod tests {
             resolve_db_path(&cfg, tmp.path()),
             PathBuf::from("/tmp/custom-ph.redb")
         );
+    }
+
+    #[test]
+    fn never_serializes_secrets_and_loads_legacy_config() {
+        let tmp = tempdir().unwrap();
+        let legacy = r#"{
+            "endpoint": "http://localhost:8000/v1",
+            "apiKey": "legacy-api-key",
+            "sapiensToken": "legacy-sapiens-token",
+            "sapiensEnabled": true
+        }"#;
+        let path = tmp.path().join("config.json");
+        fs::write(&path, legacy).unwrap();
+
+        let cfg = load_config_from(tmp.path());
+        assert_eq!(cfg.api_key.as_deref(), Some("legacy-api-key"));
+        assert_eq!(cfg.sapiens_token.as_deref(), Some("legacy-sapiens-token"));
+        assert!(legacy_secret_warning().contains("PH_API_KEY"));
+        assert!(legacy_secret_warning().contains("PH_SAPIENS_TOKEN"));
+
+        let snake: PhConfig =
+            serde_json::from_str(r#"{"api_key":"snake-key","sapiens_token":"snake-token"}"#)
+                .unwrap();
+        assert_eq!(snake.api_key.as_deref(), Some("snake-key"));
+        assert_eq!(snake.sapiens_token.as_deref(), Some("snake-token"));
+
+        save_config_to(tmp.path(), &cfg).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("legacy-api-key"));
+        assert!(!raw.contains("legacy-sapiens-token"));
+        assert!(!raw.contains("api_key"));
+        assert!(!raw.contains("sapiens_token"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let reloaded = load_config_from(tmp.path());
+        assert_eq!(reloaded.api_key, None);
+        assert_eq!(reloaded.sapiens_token, None);
+        assert_eq!(reloaded.endpoint, "http://localhost:8000/v1");
     }
 }
