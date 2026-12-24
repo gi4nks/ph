@@ -14,6 +14,9 @@ pub struct CanonicalFactSummary {
     pub revision: u64,
 }
 
+const SAPIENS_RETRY_ATTEMPTS: usize = 3;
+const SAPIENS_RETRY_BASE_MS: u64 = 50;
+
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -21,15 +24,40 @@ fn client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+// Bounded exponential backoff for transient server errors (5xx) and request timeouts.
+async fn send_with_retry(
+    mut build: impl FnMut() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, String> {
+    let mut last_err = String::new();
+    for attempt in 0..SAPIENS_RETRY_ATTEMPTS {
+        match build().send().await {
+            Ok(resp) if resp.status().is_server_error() => {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                last_err = format!("Sapiens HTTP {}: {}", status, text.trim());
+            }
+            Ok(resp) => return Ok(resp),
+            Err(e) if e.is_timeout() => {
+                last_err = format!("Sapiens request failed: {}", e);
+            }
+            Err(e) => return Err(format!("Sapiens request failed: {}", e)),
+        }
+        if attempt + 1 < SAPIENS_RETRY_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(
+                SAPIENS_RETRY_BASE_MS * (1u64 << attempt),
+            ))
+            .await;
+        }
+    }
+    Err(last_err)
+}
+
 pub async fn health_check(cfg: &PhConfig) -> Result<String, String> {
     let base = resolve_sapiens_url(cfg)
         .ok_or_else(|| "Sapiens URL not configured (use `ph sapiens url <url>`)".to_string())?;
     let url = join_url(&base, "/live");
-    let resp = client()
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Sapiens request failed: {}", e))?;
+    let http = client();
+    let resp = send_with_retry(|| http.get(&url)).await?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if status.is_success() {
@@ -61,22 +89,26 @@ async fn send_json(
     let base = resolve_sapiens_url(cfg)
         .ok_or_else(|| "Sapiens URL not configured (use `ph sapiens url <url>`)".to_string())?;
     let url = join_url(&base, path);
-    let mut req = client().request(method, &url);
-    if let Some(payload) = body {
-        let payload = if cfg.redact_secrets {
+    let payload = body.map(|payload| {
+        if cfg.redact_secrets {
             redact_json_values(payload)
         } else {
             payload
-        };
-        req = req.json(&payload);
-    }
-    if let Some(tok) = resolve_sapiens_token(cfg) {
-        req = req.bearer_auth(tok);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Sapiens request failed: {}", e))?;
+        }
+    });
+    let token = resolve_sapiens_token(cfg);
+    let http = client();
+    let resp = send_with_retry(|| {
+        let mut req = http.request(method.clone(), &url);
+        if let Some(payload) = &payload {
+            req = req.json(payload);
+        }
+        if let Some(tok) = &token {
+            req = req.bearer_auth(tok);
+        }
+        req
+    })
+    .await?;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
@@ -226,14 +258,16 @@ pub async fn delete_canonical_fact(cfg: &PhConfig, key: &str) -> Result<(), Stri
         &base,
         &format!("/v1/facts/canonical/{}?scope={}", segment, scope),
     );
-    let mut req = client().delete(&url);
-    if let Some(tok) = resolve_sapiens_token(cfg) {
-        req = req.bearer_auth(tok);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Sapiens request failed: {}", e))?;
+    let token = resolve_sapiens_token(cfg);
+    let http = client();
+    let resp = send_with_retry(|| {
+        let mut req = http.delete(&url);
+        if let Some(tok) = &token {
+            req = req.bearer_auth(tok);
+        }
+        req
+    })
+    .await?;
     let status = resp.status();
     if status.is_success() {
         Ok(())
@@ -573,5 +607,167 @@ mod tests {
             assert!(body.contains("[REDACTED]"));
         }
         assert!(seen[3].contains(secret));
+    }
+
+    #[tokio::test]
+    async fn retries_transient_5xx_and_recovers() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(Mutex::new(0usize));
+        let count_srv = Arc::clone(&count);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let n = {
+                        let mut c = count_srv.lock().unwrap();
+                        *c += 1;
+                        *c
+                    };
+                    let (status, body) = if n < 3 {
+                        (
+                            "503 Service Unavailable",
+                            r#"{"error":"temporarily unavailable"}"#,
+                        )
+                    } else {
+                        ("200 OK", r#"{"id":"prop-ok","status":"accepted"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let cfg = PhConfig {
+            sapiens_enabled: true,
+            sapiens_url: Some(format!("http://{}", addr)),
+            ..Default::default()
+        };
+        let prop = propose_memory(&cfg, "eventual success", None)
+            .await
+            .unwrap();
+        assert_eq!(prop["id"], "prop-ok");
+        let _ = handle.join();
+        assert_eq!(*count.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn preserves_5xx_error_detail_and_does_not_retry_4xx() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(Mutex::new(0usize));
+        let count_srv = Arc::clone(&count);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let n = {
+                        let mut c = count_srv.lock().unwrap();
+                        *c += 1;
+                        *c
+                    };
+                    let (status, body) = if n <= 3 {
+                        (
+                            "503 Service Unavailable",
+                            r#"{"error":"backend overloaded"}"#,
+                        )
+                    } else {
+                        ("400 Bad Request", r#"{"error":"bad scope"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let cfg = PhConfig {
+            sapiens_enabled: true,
+            sapiens_url: Some(format!("http://{}", addr)),
+            ..Default::default()
+        };
+        let err = propose_memory(&cfg, "fails", None).await.unwrap_err();
+        assert!(err.contains("Sapiens HTTP 503"), "{}", err);
+        assert!(err.contains("backend overloaded"), "{}", err);
+        let err = propose_memory(&cfg, "bad", None).await.unwrap_err();
+        assert!(err.contains("Sapiens HTTP 400"), "{}", err);
+        assert!(err.contains("bad scope"), "{}", err);
+        let _ = handle.join();
+        assert_eq!(*count.lock().unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn retries_request_timeouts_with_backoff() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::Duration as StdDuration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(Mutex::new(0usize));
+        let count_srv = Arc::clone(&count);
+
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let n = {
+                        let mut c = count_srv.lock().unwrap();
+                        *c += 1;
+                        *c
+                    };
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        if n == 1 {
+                            thread::sleep(StdDuration::from_millis(300));
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            );
+                        } else {
+                            let body = r#"{"ok":true}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    });
+                }
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(120))
+            .build()
+            .unwrap();
+        let url = format!("http://{}/live", addr);
+        let resp = send_with_retry(|| http.get(&url)).await.unwrap();
+        assert!(resp.status().is_success());
+        let _ = handle.join();
+        assert_eq!(*count.lock().unwrap(), 2);
     }
 }

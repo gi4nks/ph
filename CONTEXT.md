@@ -42,6 +42,7 @@
 - [ADR-0005](docs/adr/0005-optional-sapiens-remote.md) — Optional external Sapiens remote with pending-sync fallback (Accepted).
 - [ADR-0006](docs/adr/0006-hook-import-wrap-capture.md) — Hook, import, and wrap capture adapters for AI CLIs (Accepted).
 - [ADR-0007](docs/adr/0007-mandatory-redaction-and-secret-handling.md) — Mandatory store-boundary redaction, extended secret patterns, idempotency, remote payload defense in depth (Accepted).
+- [ADR-0008](docs/adr/0008-concurrency-durability-and-scale.md) — redb single-writer backoff, hook capture durability, Sapiens retries, and observability counters (Accepted).
 - [ADR-0010](docs/adr/0010-credential-precedence-and-url-safety.md) — Env-first credentials, no secrets on disk, legacy config tolerance, Sapiens URL percent-encoding (Accepted).
 
 <!-- Local dev environment only — remove or comment out for repositories outside this environment -->
