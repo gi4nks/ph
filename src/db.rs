@@ -14,6 +14,8 @@ const OPEN_RETRY_BASE_MS: u64 = 10;
 const OPEN_RETRY_MAX_MS: u64 = 250;
 
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
+const COUNTER_DROPPED_CAPTURES: &str = "dropped_captures";
+const COUNTER_SYNC_FAILURES: &str = "sync_failures";
 const INTERACTIONS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("interactions");
 const HASHES_TABLE: TableDefinition<&str, u64> = TableDefinition::new("capture_hashes");
 const TOKEN_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("token_index");
@@ -66,6 +68,8 @@ pub struct DbStats {
     pub total_memories: usize,
     pub pending_sync: usize,
     pub starred: usize,
+    pub dropped_captures: u64,
+    pub sync_failures: u64,
     pub by_tool: BTreeMap<String, usize>,
     pub by_project: BTreeMap<String, usize>,
 }
@@ -1014,12 +1018,40 @@ impl PhStore {
         Ok(true)
     }
 
+    pub fn increment_meta_counter(&self, key: &str) -> Result<u64, String> {
+        let tx = self.db.begin_write().map_err(|e| e.to_string())?;
+        let next = {
+            let mut meta = tx.open_table(META_TABLE).map_err(|e| e.to_string())?;
+            let current = meta
+                .get(key)
+                .map_err(|e| e.to_string())?
+                .map(|g| g.value())
+                .unwrap_or(0);
+            let next = current.saturating_add(1);
+            meta.insert(key, next).map_err(|e| e.to_string())?;
+            next
+        };
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
+    pub fn record_dropped_capture(&self) -> Result<u64, String> {
+        self.increment_meta_counter(COUNTER_DROPPED_CAPTURES)
+    }
+
+    pub fn record_sync_failure(&self) -> Result<u64, String> {
+        self.increment_meta_counter(COUNTER_SYNC_FAILURES)
+    }
+
     pub fn stats(&self) -> Result<DbStats, String> {
         let tx = self.db.begin_read().map_err(|e| e.to_string())?;
+        let meta = tx.open_table(META_TABLE).map_err(|e| e.to_string())?;
         let interactions = tx
             .open_table(INTERACTIONS_TABLE)
             .map_err(|e| e.to_string())?;
         let memories = tx.open_table(MEMORIES_TABLE).map_err(|e| e.to_string())?;
+        let counter =
+            |key: &str| -> u64 { meta.get(key).ok().flatten().map(|g| g.value()).unwrap_or(0) };
 
         let mut total_interactions = 0usize;
         let mut starred = 0usize;
@@ -1057,6 +1089,8 @@ impl PhStore {
             total_memories,
             pending_sync,
             starred,
+            dropped_captures: counter(COUNTER_DROPPED_CAPTURES),
+            sync_failures: counter(COUNTER_SYNC_FAILURES),
             by_tool,
             by_project,
         })
@@ -1124,6 +1158,25 @@ mod tests {
 
         store.set_memory_forgotten(m.id, false).unwrap();
         assert_eq!(store.list_memories(None, false, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn records_dropped_capture_and_sync_failure_counters_in_meta() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("ph.redb");
+        {
+            let store = PhStore::open(&path).unwrap();
+            assert_eq!(store.stats().unwrap().dropped_captures, 0);
+            assert_eq!(store.stats().unwrap().sync_failures, 0);
+            assert_eq!(store.record_dropped_capture().unwrap(), 1);
+            assert_eq!(store.record_dropped_capture().unwrap(), 2);
+            assert_eq!(store.record_sync_failure().unwrap(), 1);
+        }
+        // Counters survive reopen.
+        let store = PhStore::open(&path).unwrap();
+        let st = store.stats().unwrap();
+        assert_eq!(st.dropped_captures, 2);
+        assert_eq!(st.sync_failures, 1);
     }
 
     #[test]

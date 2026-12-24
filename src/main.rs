@@ -350,7 +350,31 @@ fn ph_debug_enabled() -> bool {
         .unwrap_or(false)
 }
 
-fn hook_failure(stage: &str, tool: &str, db_path: &std::path::Path, err: &str) -> ! {
+fn debug_diag(message: &str) {
+    if ph_debug_enabled() {
+        eprintln!("{}", format!("ph debug: {}", message).dimmed());
+    }
+}
+
+fn record_sync_failure(store: &PhStore, stage: &str, err: &str) {
+    debug_diag(&format!("{} failed: {}", stage, err));
+    if let Err(e) = store.record_sync_failure() {
+        debug_diag(&format!("failed to record sync_failures counter: {}", e));
+    }
+}
+
+fn hook_failure(
+    stage: &str,
+    tool: &str,
+    db_path: &std::path::Path,
+    err: &str,
+    store: Option<&PhStore>,
+) -> ! {
+    if let Some(store) = store {
+        if let Err(e) = store.record_dropped_capture() {
+            debug_diag(&format!("failed to record dropped_captures counter: {}", e));
+        }
+    }
     eprintln!(
         "{}",
         format!("ph hook: {} for {} failed: {}", stage, tool, err).red()
@@ -404,7 +428,7 @@ fn main() {
             let db_path = resolve_db_path(&cfg, &home);
             let store = match PhStore::open_with_config(&db_path, &cfg) {
                 Ok(s) => s,
-                Err(e) => hook_failure("open database", &tool, &db_path, &e),
+                Err(e) => hook_failure("open database", &tool, &db_path, &e, None),
             };
             if let Err(e) = run_hook(
                 &store,
@@ -414,7 +438,7 @@ fn main() {
                 response.as_deref(),
                 hook_cwd.as_deref(),
             ) {
-                hook_failure("capture interaction", &tool, &db_path, &e);
+                hook_failure("capture interaction", &tool, &db_path, &e, Some(&store));
             }
         }
         Commands::Search {
@@ -640,7 +664,10 @@ fn main() {
                     {
                         match rt.block_on(sapiens::propose_memory(&cfg, &text, Some(&scope))) {
                             Ok(_) => "synced",
-                            Err(_) => "pending",
+                            Err(e) => {
+                                record_sync_failure(&store, "sapiens propose_memory", &e);
+                                "pending"
+                            }
                         }
                     } else {
                         "local"
@@ -1074,6 +1101,22 @@ fn main() {
                 "starred".bold(),
                 st.starred.to_string().yellow()
             );
+            println!(
+                "  {:<22} {}",
+                "dropped_captures".bold(),
+                st.dropped_captures.to_string().yellow()
+            );
+            println!(
+                "  {:<22} {}",
+                "sync_failures".bold(),
+                st.sync_failures.to_string().yellow()
+            );
+            if st.dropped_captures > 0 || st.sync_failures > 0 {
+                debug_diag(&format!(
+                    "status counters: dropped_captures={} sync_failures={}",
+                    st.dropped_captures, st.sync_failures
+                ));
+            }
 
             if !st.by_tool.is_empty() {
                 println!("\n{} {}", "▸".magenta().bold(), "Tools".magenta().bold());
@@ -1168,12 +1211,17 @@ fn main() {
                                 continue;
                             }
                         }
-                        if rt
-                            .block_on(sapiens::propose_memory(&cfg, &m.content, Some(&m.scope)))
-                            .is_ok()
+                        match rt.block_on(sapiens::propose_memory(&cfg, &m.content, Some(&m.scope)))
                         {
-                            let _ = store.set_memory_sync_status(m.id, "synced");
-                            pushed_memories += 1;
+                            Ok(_) => {
+                                let _ = store.set_memory_sync_status(m.id, "synced");
+                                pushed_memories += 1;
+                            }
+                            Err(e) => record_sync_failure(
+                                &store,
+                                &format!("sapiens propose_memory for memory #{}", m.id),
+                                &e,
+                            ),
                         }
                     }
                     let mut pushed_interactions = 0usize;
@@ -1188,12 +1236,17 @@ fn main() {
                             truncate(&it.prompt, 300),
                             truncate(&it.response, 400)
                         );
-                        if rt
-                            .block_on(sapiens::propose_memory(&cfg, &summary, Some("project")))
-                            .is_ok()
+                        match rt.block_on(sapiens::propose_memory(&cfg, &summary, Some("project")))
                         {
-                            let _ = store.mark_interaction_synced(it.id);
-                            pushed_interactions += 1;
+                            Ok(_) => {
+                                let _ = store.mark_interaction_synced(it.id);
+                                pushed_interactions += 1;
+                            }
+                            Err(e) => record_sync_failure(
+                                &store,
+                                &format!("sapiens propose_memory for interaction #{}", it.id),
+                                &e,
+                            ),
                         }
                     }
                     println!(
@@ -1299,20 +1352,33 @@ fn main() {
                             } else {
                                 cand
                             };
-                            let sync_status =
-                                if cfg.sapiens_auto_sync && resolve_sapiens_url(&cfg).is_some() {
-                                    match rt.block_on(sapiens::propose_memory(
-                                        &cfg,
-                                        &cand,
-                                        Some("project"),
-                                    )) {
-                                        Ok(_) => "synced",
-                                        Err(_) => "pending",
+                            let store = PhStore::open_with_config(&db_path, &cfg);
+                            let sync_status = if cfg.sapiens_auto_sync
+                                && resolve_sapiens_url(&cfg).is_some()
+                            {
+                                match rt.block_on(sapiens::propose_memory(
+                                    &cfg,
+                                    &cand,
+                                    Some("project"),
+                                )) {
+                                    Ok(_) => "synced",
+                                    Err(e) => {
+                                        match &store {
+                                            Ok(s) => {
+                                                record_sync_failure(s, "sapiens propose_memory", &e)
+                                            }
+                                            Err(_) => debug_diag(&format!(
+                                                "sapiens propose_memory failed: {}",
+                                                e
+                                            )),
+                                        }
+                                        "pending"
                                     }
-                                } else {
-                                    "local"
-                                };
-                            if let Ok(store) = PhStore::open_with_config(&db_path, &cfg) {
+                                }
+                            } else {
+                                "local"
+                            };
+                            if let Ok(store) = store {
                                 let _ = store.add_memory(
                                     &it.project,
                                     "project",
