@@ -182,7 +182,72 @@ fn e2e_import_sessions_timeline_export_wrap_and_vacuum() {
 
 #[test]
 fn e2e_memory_lifecycle_context_and_mcp_stdio() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
     let tmp = tempdir().unwrap();
+
+    // Mock Sapiens server capturing outbound proposal payloads
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_thread = Arc::clone(&captured);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_thread.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut req = String::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                if let Some(pos) = req.find("\r\n\r\n") {
+                                    let len = req[..pos]
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    if req.len() - pos - 4 >= len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if req.starts_with("POST /v1/proposals") {
+                        captured_thread.lock().unwrap().push(req);
+                    }
+                    let body = r#"{"status":"accepted"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
 
     assert!(run_ph(
         tmp.path(),
@@ -228,6 +293,41 @@ fn e2e_memory_lifecycle_context_and_mcp_stdio() {
     let mem_show = run_ph(tmp.path(), &["memory", "show", "1"], None);
     assert!(stdout_str(&mem_show).contains("redb replaces sqlite cleanly"));
 
+    // Credential in a saved memory must be redacted locally and before remote propose
+    let base_url = format!("http://{}", addr);
+    let cli_secret = "sk-proj-cliSecretValue1234567890";
+    let cli_credential = "cli note with key sk-proj-cliSecretValue1234567890 for e2eproj";
+    assert!(run_ph(tmp.path(), &["sapiens", "url", &base_url], None)
+        .status
+        .success());
+    let cred_add = run_ph(
+        tmp.path(),
+        &["memory", "add", "--project", "e2eproj", cli_credential],
+        None,
+    );
+    assert!(cred_add.status.success());
+    assert!(stdout_str(&cred_add).contains("sync=synced"));
+
+    let mem_list = run_ph(tmp.path(), &["memory", "list", "--project", "e2eproj"], None);
+    let mem_list_out = stdout_str(&mem_list);
+    assert!(mem_list_out.contains("[REDACTED]"));
+    assert!(mem_list_out.contains("redb replaces sqlite cleanly"));
+    assert!(mem_list_out.contains("cli note with key"));
+    assert!(!mem_list_out.contains(cli_secret));
+
+    let cred_show = run_ph(tmp.path(), &["memory", "show", "3"], None);
+    let cred_show_out = stdout_str(&cred_show);
+    assert!(cred_show_out.contains("[REDACTED]"));
+    assert!(cred_show_out.contains("cli note with key"));
+    assert!(!cred_show_out.contains(cli_secret));
+
+    let ctx_all = run_ph(tmp.path(), &["context", "--project", "e2eproj"], None);
+    let ctx_all_out = stdout_str(&ctx_all);
+    assert!(ctx_all_out.contains("[REDACTED]"));
+    assert!(ctx_all_out.contains("redb replaces sqlite cleanly"));
+    assert!(ctx_all_out.contains("cli note with key"));
+    assert!(!ctx_all_out.contains(cli_secret));
+
     assert!(run_ph(tmp.path(), &["memory", "forget", "1"], None)
         .status
         .success());
@@ -246,22 +346,50 @@ fn e2e_memory_lifecycle_context_and_mcp_stdio() {
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_memories","arguments":{"query":"mcp","project":"e2eproj"}}}"#,
         "\n",
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_project_context","arguments":{"project":"e2eproj"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"save_memory","arguments":{"content":"mcp saved credential note sk-proj-mcpSecretValue1234567890","project":"e2eproj"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search_memories","arguments":{"query":"credential","project":"e2eproj"}}}"#,
         "\n"
     );
     let mcp = run_ph(tmp.path(), &["mcp"], Some(mcp_input));
     assert!(mcp.status.success());
     let mcp_out = stdout_str(&mcp);
     let lines: Vec<&str> = mcp_out.lines().collect();
-    assert_eq!(lines.len(), 5);
+    assert_eq!(lines.len(), 7);
 
     let list_resp: Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 5);
 
     let ctx_resp: Value = serde_json::from_str(lines[4]).unwrap();
-    assert!(ctx_resp["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("mcp saved fact"));
+    let ctx_text = ctx_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ctx_text.contains("mcp saved fact"));
+    assert!(ctx_text.contains("[REDACTED]"));
+    assert!(!ctx_text.contains(cli_secret));
+
+    let mcp_secret = "sk-proj-mcpSecretValue1234567890";
+    let save_resp: Value = serde_json::from_str(lines[5]).unwrap();
+    let save_text = save_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(save_text.contains("[REDACTED]"));
+    assert!(save_text.contains("mcp saved credential note"));
+    assert!(!save_text.contains(mcp_secret));
+
+    let search_resp: Value = serde_json::from_str(lines[6]).unwrap();
+    let search_text = search_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(search_text.contains("[REDACTED]"));
+    assert!(search_text.contains("mcp saved credential note"));
+    assert!(!search_text.contains(mcp_secret));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let proposals = captured.lock().unwrap();
+    assert!(proposals.len() >= 2, "expected two propose payloads");
+    let all_proposals = proposals.join("\n");
+    assert!(all_proposals.contains("[REDACTED]"));
+    assert!(all_proposals.contains("cli note with key"));
+    assert!(all_proposals.contains("mcp saved credential note"));
+    assert!(!all_proposals.contains(cli_secret));
+    assert!(!all_proposals.contains(mcp_secret));
 
     assert!(run_ph(tmp.path(), &["memory", "undo", "1"], None)
         .status
