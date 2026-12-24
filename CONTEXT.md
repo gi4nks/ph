@@ -22,17 +22,17 @@
 - `PhStore::record_interaction` — the only capture path (SHA-256 context dedup); adapters (`run_hook`, `import_tool`, `wrap_tool`) call `redact_secrets` under `cfg.redact_secrets`; memories are not redacted.
 - `search_hybrid` / `search_interactions` / `search_memories` — reuse for any recall feature; do not re-implement ranking.
 - `build_project_context` — reuse for context assembly (CLI `ph context` and MCP `get_project_context`).
-- `resolve_sapiens_url/token/scope` (config) — single source of truth for Sapiens config layering (env > config file).
+- `resolve_sapiens_url/token/scope` (config) — single source of truth: url requires `sapiens_enabled`, then `PH_SAPIENS_URL` > `SAPIENS_URL` > config; token `PH_SAPIENS_TOKEN` > `SAPIENS_TOKEN` > config; scope `PH_SAPIENS_SCOPE` > config > `"personal"`.
 - `parse_jsonl_turns` / `default_tool_paths` — reuse for any new transcript importer.
 
 ## Domain Invariants
 1. Pure Rust only: no C-linked crates, no external database servers; ship one self-contained binary (ADR-0001).
 2. Local-first: all core capture/recall works offline; network access is optional and never blocks capture (ADR-0002).
 3. Dedup by SHA-256 `capture_hash`; identical content is stored exactly once (ADR-0002).
-4. Secrets are redacted before persistence; redaction guarantees must hold end-to-end, including any sync (ADR-0002).
+4. Secrets are redacted on interaction capture before persistence; `add_memory`/MCP `save_memory`/Sapiens proposals do **not** redact (ADR-0002 drift).
 5. Sapiens sync failures mark records `pending` (`hub_sync_status` / `synced_to_sapiens`) — never drop data (ADR-0005).
-6. MCP exposes exactly five tools; tool failures return `isError: true` results, not protocol errors (ADR-0004).
-7. Config secrets resolve env-first (`PH_SAPIENS_*`) so credentials need not live on disk (ADR-0005).
+6. MCP exposes exactly five tools (BM25-only `search_history`, formatted-text `get_project_context`, `save_memory` with hardcoded `"normal"` sensitivity); tool failures return `isError: true`, not protocol errors (ADR-0004).
+7. Config secrets resolve env-first (`PH_SAPIENS_URL`/`TOKEN`/`SCOPE`, `PH_API_KEY`) so credentials need not live on disk (ADR-0005).
 
 ## ADR Index (docs/adr/)
 - [ADR-0001](docs/adr/0001-pure-rust-single-binary-redb.md) — Pure-Rust single binary with embedded redb store, no C dependencies (Accepted).
