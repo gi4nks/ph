@@ -394,6 +394,11 @@ fn e2e_memory_lifecycle_context_and_mcp_stdio() {
     assert!(search_text.contains("[REDACTED]"));
     assert!(search_text.contains("mcp saved credential note"));
     assert!(!search_text.contains(mcp_secret));
+    let search_page: Value = serde_json::from_str(search_text).unwrap();
+    assert!(!search_page["items"].as_array().unwrap().is_empty());
+    assert!(search_page["total_scanned"].as_u64().unwrap() >= 1);
+    assert!(!search_page["truncated"].as_bool().unwrap());
+    assert!(search_page["next_offset"].is_null());
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
@@ -770,4 +775,170 @@ fn e2e_remote_push_analyze_and_semantic_search_with_mock_servers() {
         3,
         "bearer auth must stay intact on proposal pushes"
     );
+}
+
+#[test]
+fn e2e_paging_beyond_legacy_caps() {
+    use ph::db::PhStore;
+
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("ph.redb");
+    let workdir = tmp.path().to_str().unwrap();
+    {
+        let store = PhStore::open(&db_path).unwrap();
+        for i in 0..1005 {
+            store
+                .add_memory(
+                    "pagproj",
+                    "project",
+                    "note",
+                    "normal",
+                    &format!("memory item {:04} pagingtoken", i),
+                    None,
+                    "local",
+                )
+                .unwrap();
+        }
+        for i in 0..2005 {
+            store
+                .record_interaction(
+                    "claude",
+                    "pagproj",
+                    workdir,
+                    &format!("paging interaction {:04}", i),
+                    "ok",
+                    Some(&format!("sess-{:04}", i)),
+                )
+                .unwrap();
+        }
+    }
+
+    // ph memory list: explicit --limit/--offset plus stderr truncation notice.
+    let list_head = run_ph(
+        tmp.path(),
+        &["memory", "list", "--project", "pagproj", "--limit", "1000"],
+        None,
+    );
+    assert!(list_head.status.success());
+    assert_eq!(stdout_str(&list_head).lines().count(), 1000);
+    let list_err = String::from_utf8_lossy(&list_head.stderr);
+    assert!(list_err.contains("Truncated"));
+    assert!(list_err.contains("--offset 1000"));
+
+    let list_tail = run_ph(
+        tmp.path(),
+        &[
+            "memory",
+            "list",
+            "--project",
+            "pagproj",
+            "--limit",
+            "1000",
+            "--offset",
+            "1000",
+        ],
+        None,
+    );
+    assert!(list_tail.status.success());
+    assert_eq!(stdout_str(&list_tail).lines().count(), 5);
+    assert!(!String::from_utf8_lossy(&list_tail.stderr).contains("Truncated"));
+
+    // ph memory search: paginated past the legacy 1000 cap.
+    let search_head = run_ph(
+        tmp.path(),
+        &[
+            "memory",
+            "search",
+            "--project",
+            "pagproj",
+            "--limit",
+            "1000",
+            "pagingtoken",
+        ],
+        None,
+    );
+    assert!(search_head.status.success());
+    assert_eq!(stdout_str(&search_head).lines().count(), 1000);
+    assert!(String::from_utf8_lossy(&search_head.stderr).contains("--offset 1000"));
+
+    let search_tail = run_ph(
+        tmp.path(),
+        &[
+            "memory",
+            "search",
+            "--project",
+            "pagproj",
+            "--limit",
+            "1000",
+            "--offset",
+            "1000",
+            "pagingtoken",
+        ],
+        None,
+    );
+    assert!(search_tail.status.success());
+    assert_eq!(stdout_str(&search_tail).lines().count(), 5);
+    assert!(!String::from_utf8_lossy(&search_tail.stderr).contains("Truncated"));
+
+    // ph sessions: paginated past the legacy 2000 cap.
+    let sessions_head = run_ph(tmp.path(), &["sessions", "--all", "--limit", "2000"], None);
+    assert!(sessions_head.status.success());
+    assert_eq!(stdout_str(&sessions_head).lines().count(), 2000);
+    assert!(String::from_utf8_lossy(&sessions_head.stderr).contains("--offset 2000"));
+
+    let sessions_tail = run_ph(
+        tmp.path(),
+        &["sessions", "--all", "--limit", "2000", "--offset", "2000"],
+        None,
+    );
+    assert!(sessions_tail.status.success());
+    assert_eq!(stdout_str(&sessions_tail).lines().count(), 5);
+    assert!(!String::from_utf8_lossy(&sessions_tail.stderr).contains("Truncated"));
+
+    // MCP search_memories: optional offset, explicit truncation metadata, isError behavior.
+    let mcp_input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_memories","arguments":{"query":"pagingtoken","project":"pagproj","limit":1000}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_memories","arguments":{"query":"pagingtoken","project":"pagproj","limit":1000,"offset":1000}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nonexistent_tool","arguments":{}}}"#,
+        "\n"
+    );
+    let mcp = run_ph(tmp.path(), &["mcp"], Some(mcp_input));
+    assert!(mcp.status.success());
+    let mcp_out = stdout_str(&mcp);
+    let lines: Vec<&str> = mcp_out.lines().collect();
+    assert_eq!(lines.len(), 4);
+
+    let list_resp: Value = serde_json::from_str(lines[0]).unwrap();
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    let mem_tool = tools
+        .iter()
+        .find(|t| t["name"] == "search_memories")
+        .unwrap();
+    assert!(mem_tool["inputSchema"]["properties"]["offset"].is_object());
+
+    let first_page: Value = serde_json::from_str(lines[1]).unwrap();
+    let first_text = first_page["result"]["content"][0]["text"].as_str().unwrap();
+    let first: Value = serde_json::from_str(first_text).unwrap();
+    assert_eq!(first["items"].as_array().unwrap().len(), 1000);
+    assert_eq!(first["total_scanned"], 1005);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["next_offset"], 1000);
+
+    let second_page: Value = serde_json::from_str(lines[2]).unwrap();
+    let second_text = second_page["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let second: Value = serde_json::from_str(second_text).unwrap();
+    assert_eq!(second["items"].as_array().unwrap().len(), 5);
+    assert_eq!(second["total_scanned"], 1005);
+    assert_eq!(second["truncated"], false);
+    assert!(second["next_offset"].is_null());
+
+    let err_resp: Value = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(err_resp["result"]["isError"], true);
 }
