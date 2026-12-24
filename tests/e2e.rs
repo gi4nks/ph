@@ -430,12 +430,108 @@ fn e2e_bare_guide_doctor_and_setup_hook_targets() {
     assert!(doc_out.contains("redb store ok"));
     assert!(doc_out.contains("sapiens: unconfigured"));
 
-    let setup_all = run_ph(tmp.path(), &["setup", "all"], None);
+    let host = tempdir().unwrap();
+    let setup_env = [("PH_SETUP_HOME", host.path().to_str().unwrap())];
+    let setup_all = run_ph_with_env(tmp.path(), &["setup", "all"], None, &setup_env);
     assert!(setup_all.status.success());
     let all_out = stdout_str(&setup_all);
     for tool in ["claude", "codex", "gemini", "agy", "opencode"] {
         assert!(all_out.contains(tool), "missing tool {}", tool);
     }
+
+    assert_setup_installs_hooks_and_is_idempotent();
+}
+
+fn assert_setup_installs_hooks_and_is_idempotent() {
+    let tmp = tempdir().unwrap();
+    let host = tempdir().unwrap();
+    let env = [("PH_SETUP_HOME", host.path().to_str().unwrap())];
+
+    let claude_script = host.path().join(".claude/ph-hook.sh");
+    let claude_cfg = host.path().join(".claude/settings.json");
+    fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &claude_cfg,
+        r#"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo user-hook"}]}]}}"#,
+    )
+    .unwrap();
+
+    let dry = run_ph_with_env(tmp.path(), &["setup", "claude", "--dry-run"], None, &env);
+    assert!(dry.status.success());
+    let dry_out = stdout_str(&dry);
+    assert!(dry_out.contains("would install hook script"));
+    assert!(dry_out.contains("would register Stop hook"));
+    assert!(!claude_script.exists());
+
+    let first = run_ph_with_env(tmp.path(), &["setup", "claude"], None, &env);
+    assert!(first.status.success());
+    let first_out = stdout_str(&first);
+    assert!(first_out.contains("installed hook script"));
+    assert!(first_out.contains("registered Stop hook"));
+    assert!(claude_script.is_file());
+    assert!(fs::read_to_string(&claude_script)
+        .unwrap()
+        .contains("ph hook claude"));
+
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+    assert_eq!(cfg["theme"], "dark");
+    let stop = cfg["hooks"]["Stop"].as_array().unwrap();
+    assert_eq!(stop.len(), 2);
+    assert_eq!(stop[0]["hooks"][0]["command"], "echo user-hook");
+    assert_eq!(stop[1]["hooks"][0]["name"], "ph-claude");
+    assert!(stop[1]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains("ph-hook.sh"));
+
+    let second = run_ph_with_env(tmp.path(), &["setup", "claude"], None, &env);
+    assert!(second.status.success());
+    assert!(stdout_str(&second).contains("unchanged"));
+    let cfg2: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+    assert_eq!(cfg2["hooks"]["Stop"].as_array().unwrap().len(), 2);
+
+    let all = run_ph_with_env(tmp.path(), &["setup", "all"], None, &env);
+    assert!(all.status.success());
+    for (tool, script_rel, config_rel) in [
+        ("codex", ".codex/ph-hook.sh", Some(".codex/hooks.json")),
+        (
+            "gemini",
+            ".gemini/ph-hook.sh",
+            Some(".gemini/settings.json"),
+        ),
+        ("agy", ".agy/ph-hook.sh", Some(".agy/settings.json")),
+        ("opencode", ".config/opencode/plugins/ph-plugin.ts", None),
+    ] {
+        let script = host.path().join(script_rel);
+        let marker = format!("ph hook {}", tool);
+        assert!(script.is_file(), "missing installed script {}", script_rel);
+        assert!(
+            fs::read_to_string(&script).unwrap().contains(&marker),
+            "missing {} in {}",
+            marker,
+            script_rel
+        );
+        if let Some(config_rel) = config_rel {
+            let host_cfg: Value =
+                serde_json::from_str(&fs::read_to_string(host.path().join(config_rel)).unwrap())
+                    .unwrap();
+            let name = format!("ph-{}", tool);
+            assert!(
+                serde_json::to_string(&host_cfg["hooks"])
+                    .unwrap()
+                    .contains(&name),
+                "missing {} in {}",
+                name,
+                config_rel
+            );
+        }
+    }
+
+    let all_again = run_ph_with_env(tmp.path(), &["setup", "all"], None, &env);
+    assert!(all_again.status.success());
+    assert!(stdout_str(&all_again)
+        .lines()
+        .all(|l| l.contains("unchanged")));
 }
 
 #[test]
