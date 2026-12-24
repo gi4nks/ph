@@ -279,6 +279,7 @@ pub fn import_tool(
         }
     };
 
+    store.set_redact_secrets(cfg.redact_secrets);
     let mut stats = ImportStats::default();
     for t in tools {
         let mut files = Vec::new();
@@ -359,6 +360,7 @@ pub fn wrap_tool(
     args: &[String],
     cwd: &Path,
 ) -> Result<i32, String> {
+    store.set_redact_secrets(cfg.redact_secrets);
     let status = Command::new(tool)
         .args(args)
         .current_dir(cwd)

@@ -1,12 +1,4 @@
-mod ai;
-mod config;
-mod context;
-mod db;
-mod hook;
-mod importer;
-mod mcp;
-mod sapiens;
-mod setup;
+use ph::{ai, config, context, db, hook, importer, mcp, sapiens, setup};
 
 use clap::{Parser, Subcommand};
 use config::{

@@ -1,9 +1,11 @@
+use crate::config::PhConfig;
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -65,6 +67,9 @@ pub struct DbStats {
 
 pub struct PhStore {
     db: Database,
+    redact_secrets: bool,
+    // 0 = use `redact_secrets`, 1 = disabled override, 2 = enabled override
+    redact_secrets_override: AtomicU8,
 }
 
 pub fn now_secs() -> u64 {
@@ -91,20 +96,159 @@ pub fn compute_capture_hash(tool: &str, workdir: &str, prompt: &str, response: &
     hex
 }
 
-pub fn redact_secrets(input: &str) -> String {
-    let mut out = input.to_string();
-    for prefix in ["sk-", "ghp_", "glpat-", "xoxb-", "AIza"] {
-        while let Some(pos) = out.find(prefix) {
-            let end = out[pos..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-                .map(|rel| pos + rel)
-                .unwrap_or(out.len());
-            if end > pos + prefix.len() + 6 {
-                out.replace_range(pos..end, "[REDACTED]");
-            } else {
-                break;
+const REDACTED: &str = "[REDACTED]";
+
+// (prefix, minimum characters after prefix, require uppercase body)
+const SECRET_PREFIXES: &[(&str, usize, bool)] = &[
+    ("sk-proj-", 16, false),
+    ("github_pat_", 16, false),
+    ("ghp_", 7, false),
+    ("glpat-", 7, false),
+    ("xoxp-", 7, false),
+    ("xoxb-", 7, false),
+    ("xoxr-", 7, false),
+    ("sk-", 7, false),
+    ("AIza", 16, false),
+    ("AKIA", 16, true),
+];
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn scan_token(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && is_token_char(bytes[end]) {
+        end += 1;
+    }
+    end
+}
+
+fn has_boundary_before(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !matches!(bytes[pos - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-')
+}
+
+fn pem_header_end(bytes: &[u8], start: usize) -> Option<usize> {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    const TAIL: &[u8] = b" PRIVATE KEY-----";
+    let tail = bytes.get(start..)?;
+    if !tail.starts_with(BEGIN) {
+        return None;
+    }
+    let search_end = tail.len().min(160);
+    let rel = tail[BEGIN.len()..search_end]
+        .windows(TAIL.len())
+        .position(|w| w == TAIL)?;
+    let end = BEGIN.len() + rel + TAIL.len();
+    if end <= BEGIN.len() + TAIL.len() || tail[..end].contains(&b'\n') {
+        return None;
+    }
+    Some(start + end)
+}
+
+fn pem_block_end(bytes: &[u8], from: usize) -> Option<usize> {
+    const END_START: &[u8] = b"-----END ";
+    const TAIL: &[u8] = b" PRIVATE KEY-----";
+    let tail = bytes.get(from..)?;
+    let mut pos = 0;
+    while let Some(rel) = tail[pos..]
+        .windows(END_START.len())
+        .position(|w| w == END_START)
+    {
+        let start = pos + rel;
+        let rest = &tail[start + END_START.len()..];
+        if let Some(end_rel) = rest.windows(TAIL.len()).position(|w| w == TAIL) {
+            if !rest[..end_rel].contains(&b'\n') {
+                return Some(from + start + END_START.len() + end_rel + TAIL.len());
             }
         }
+        pos = start + 1;
+    }
+    None
+}
+
+fn pem_body_end(bytes: &[u8], from: usize) -> usize {
+    let mut pos = from;
+    while pos < bytes.len() && bytes[pos] != b'\n' {
+        pos += 1;
+    }
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len()
+            && bytes[pos] != b'\n'
+            && (bytes[pos].is_ascii_alphanumeric()
+                || matches!(bytes[pos], b'+' | b'/' | b'=' | b'\r'))
+        {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'\n' {
+            pos += 1;
+            if pos == line_start + 1 {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    pos
+}
+
+pub fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"-----BEGIN ") {
+            if let Some(header_end) = pem_header_end(bytes, i) {
+                let stop = pem_block_end(bytes, header_end)
+                    .unwrap_or_else(|| pem_body_end(bytes, header_end));
+                out.push_str(REDACTED);
+                i = stop;
+                continue;
+            }
+        }
+        if bytes[i..].len() >= 7
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"Bearer ")
+            && has_boundary_before(bytes, i)
+        {
+            let token_end = scan_token(bytes, i + 7);
+            if token_end - (i + 7) >= 8 {
+                out.push_str("Bearer ");
+                out.push_str(REDACTED);
+                i = token_end;
+                continue;
+            }
+        }
+        let mut replaced_prefix = false;
+        for (prefix, min_tail, upper_only) in SECRET_PREFIXES {
+            if !has_boundary_before(bytes, i) || !bytes[i..].starts_with(prefix.as_bytes()) {
+                continue;
+            }
+            let body_start = i + prefix.len();
+            let body_end = scan_token(bytes, body_start);
+            let valid_body = if *upper_only {
+                bytes[body_start..body_end]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            } else {
+                true
+            };
+            if body_end - body_start >= *min_tail && valid_body {
+                out.push_str(REDACTED);
+                i = body_end;
+                replaced_prefix = true;
+            }
+            break;
+        }
+        if replaced_prefix {
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -151,6 +295,14 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 
 impl PhStore {
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_redaction(path, true)
+    }
+
+    pub fn open_with_config(path: &Path, cfg: &PhConfig) -> Result<Self, String> {
+        Self::open_with_redaction(path, cfg.redact_secrets)
+    }
+
+    fn open_with_redaction(path: &Path, redact_secrets: bool) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
@@ -173,7 +325,11 @@ impl PhStore {
                         let _ = tx.open_table(EMBEDDINGS_TABLE).map_err(|e| e.to_string())?;
                     }
                     tx.commit().map_err(|e| e.to_string())?;
-                    return Ok(Self { db });
+                    return Ok(Self {
+                        db,
+                        redact_secrets,
+                        redact_secrets_override: AtomicU8::new(0),
+                    });
                 }
                 Err(e) => {
                     last_err = e.to_string();
@@ -192,6 +348,27 @@ impl PhStore {
         ))
     }
 
+    pub fn set_redact_secrets(&self, enabled: bool) {
+        self.redact_secrets_override
+            .store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    pub fn redact_secrets_enabled(&self) -> bool {
+        match self.redact_secrets_override.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => self.redact_secrets,
+        }
+    }
+
+    fn apply_redaction(&self, text: &str) -> String {
+        if self.redact_secrets_enabled() {
+            redact_secrets(text)
+        } else {
+            text.to_string()
+        }
+    }
+
     pub fn record_interaction(
         &self,
         tool: &str,
@@ -201,7 +378,9 @@ impl PhStore {
         response: &str,
         session_id: Option<&str>,
     ) -> Result<(u64, bool), String> {
-        let capture_hash = compute_capture_hash(tool, workdir, prompt, response);
+        let prompt = self.apply_redaction(prompt);
+        let response = self.apply_redaction(response);
+        let capture_hash = compute_capture_hash(tool, workdir, &prompt, &response);
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut meta = tx.open_table(META_TABLE).map_err(|e| e.to_string())?;
@@ -225,8 +404,8 @@ impl PhStore {
                 tool: tool.to_string(),
                 project: project.to_string(),
                 workdir: workdir.to_string(),
-                prompt: prompt.to_string(),
-                response: response.to_string(),
+                prompt: prompt.clone(),
+                response: response.clone(),
                 session_id: session_id.map(str::to_string),
                 capture_hash: capture_hash.clone(),
                 starred: false,
@@ -459,6 +638,7 @@ impl PhStore {
         source_id: Option<u64>,
         hub_sync_status: &str,
     ) -> Result<MemoryRecord, String> {
+        let content = self.apply_redaction(content);
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         let record;
         {
@@ -477,7 +657,7 @@ impl PhStore {
                 scope: scope.to_string(),
                 kind: kind.to_string(),
                 sensitivity: sensitivity.to_string(),
-                content: content.to_string(),
+                content,
                 source_id,
                 hub_sync_status: hub_sync_status.to_string(),
                 forgotten: false,
@@ -945,6 +1125,183 @@ mod tests {
         assert!(clean.contains("gh=[REDACTED]"));
         assert!(clean.contains("short=sk-12"));
         assert!(clean.contains("sha=deadbeef"));
+        assert_eq!(redact_secrets(&clean), clean);
+
+        let extra = concat!(
+            "openai=sk-proj-abcdef1234567890abcdef ",
+            "github=github_pat_11ABCDEFG0123456789abcdef ",
+            "slackp=xoxp-1234567890abcdef ",
+            "slackb=xoxb-1234567890abcdef ",
+            "slackr=xoxr-1234567890abcdef ",
+            "google=AIzaSyA1234567890abcdef1234567890abcdef ",
+            "aws=AKIAIOSFODNN7EXAMPLE ",
+            "auth=Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U ",
+            "pem=-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\n-----END RSA PRIVATE KEY-----\n",
+            "plain=hello_world normal-token akiab short=AKIA"
+        );
+        let cleaned = redact_secrets(extra);
+        for secret in [
+            "sk-proj-abcdef1234567890abcdef",
+            "github_pat_11ABCDEFG0123456789abcdef",
+            "xoxp-1234567890abcdef",
+            "xoxb-1234567890abcdef",
+            "xoxr-1234567890abcdef",
+            "AIzaSyA1234567890abcdef1234567890abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "MIIEpAIBAAKCAQEA1234567890",
+            "BEGIN RSA PRIVATE KEY",
+        ] {
+            assert!(!cleaned.contains(secret), "leaked {secret}");
+        }
+        assert_eq!(cleaned.matches("[REDACTED]").count(), 9);
+        assert!(cleaned.contains("auth=Bearer [REDACTED]"));
+        assert!(cleaned.contains("plain=hello_world normal-token akiab short=AKIA"));
+        assert_eq!(
+            redact_secrets(&cleaned),
+            cleaned,
+            "redaction must be idempotent"
+        );
+    }
+
+    #[test]
+    fn store_redacts_at_boundary_and_hashes_redacted_text() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        let secret = "sk-proj-abcdef1234567890abcdef";
+
+        let (id, inserted) = store
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                &format!("token={secret}"),
+                "ok",
+                None,
+            )
+            .unwrap();
+        assert!(inserted);
+        let saved = store.get_interaction(id).unwrap().unwrap();
+        assert_eq!(saved.prompt, "token=[REDACTED]");
+        assert_eq!(
+            saved.capture_hash,
+            compute_capture_hash("claude", "/tmp/ph", "token=[REDACTED]", "ok")
+        );
+
+        // Adapter-pre-redacted input deduplicates against raw-secret input
+        let (id2, inserted2) = store
+            .record_interaction("claude", "ph", "/tmp/ph", "token=[REDACTED]", "ok", None)
+            .unwrap();
+        assert!(!inserted2);
+        assert_eq!(id, id2);
+
+        let mem = store
+            .add_memory(
+                "ph",
+                "project",
+                "decision",
+                "normal",
+                &format!("use {secret}"),
+                None,
+                "pending",
+            )
+            .unwrap();
+        assert_eq!(mem.content, "use [REDACTED]");
+        assert_eq!(
+            store.list_memories(None, false, 10).unwrap()[0].content,
+            "use [REDACTED]"
+        );
+
+        store.set_redact_secrets(false);
+        let (id3, inserted3) = store
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                &format!("token={secret}"),
+                "ok",
+                None,
+            )
+            .unwrap();
+        assert!(inserted3);
+        assert!(store
+            .get_interaction(id3)
+            .unwrap()
+            .unwrap()
+            .prompt
+            .contains(secret));
+    }
+
+    #[test]
+    fn open_with_config_governs_boundary_redaction() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("ph.redb");
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+
+        let off = PhStore::open_with_config(
+            &path,
+            &PhConfig {
+                redact_secrets: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!off.redact_secrets_enabled());
+        let (id, _) = off
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                &format!("key={secret}"),
+                "ok",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            off.get_interaction(id).unwrap().unwrap().prompt,
+            format!("key={secret}")
+        );
+        drop(off);
+
+        let on = PhStore::open_with_config(&path, &PhConfig::default()).unwrap();
+        assert!(on.redact_secrets_enabled());
+        let (id2, inserted2) = on
+            .record_interaction(
+                "claude",
+                "ph",
+                "/tmp/ph",
+                &format!("key={secret}"),
+                "ok",
+                None,
+            )
+            .unwrap();
+        assert!(inserted2);
+        assert_eq!(
+            on.get_interaction(id2).unwrap().unwrap().prompt,
+            "key=[REDACTED]"
+        );
+
+        let mem = on
+            .add_memory(
+                "ph",
+                "project",
+                "decision",
+                "normal",
+                &format!("key={secret}"),
+                None,
+                "pending",
+            )
+            .unwrap();
+        assert_eq!(mem.content, "key=[REDACTED]");
+    }
+
+    #[test]
+    fn redaction_preserves_non_secrets_and_boundaries() {
+        let ordinary =
+            "prefix_akiab short=AKIA1234567890abc token=sk-12 word=xoxb-short bearer Bearer abc";
+        assert_eq!(redact_secrets(ordinary), ordinary);
+        let embedded = "not_sk-1234567890abcdef myAKIAIOSFODNN7EXAMPLE";
+        assert_eq!(redact_secrets(embedded), embedded);
     }
 
     #[test]

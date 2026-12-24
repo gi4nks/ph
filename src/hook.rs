@@ -20,6 +20,7 @@ pub fn run_hook(
     response_arg: Option<&str>,
     cwd_arg: Option<&Path>,
 ) -> Result<(), String> {
+    store.set_redact_secrets(cfg.redact_secrets);
     let default_cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     let mut stdin_raw = String::new();
     if !io::stdin().is_terminal() {
