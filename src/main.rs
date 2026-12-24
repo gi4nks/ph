@@ -759,12 +759,17 @@ fn main() {
                     let pending = store.pending_memories().unwrap_or_default();
                     let mut synced = 0usize;
                     for m in pending {
-                        if rt
-                            .block_on(sapiens::propose_memory(&cfg, &m.content, Some(&m.scope)))
-                            .is_ok()
+                        match rt.block_on(sapiens::propose_memory(&cfg, &m.content, Some(&m.scope)))
                         {
-                            let _ = store.set_memory_sync_status(m.id, "synced");
-                            synced += 1;
+                            Ok(_) => {
+                                let _ = store.set_memory_sync_status(m.id, "synced");
+                                synced += 1;
+                            }
+                            Err(e) => record_sync_failure(
+                                &store,
+                                &format!("sapiens propose_memory for memory #{}", m.id),
+                                &e,
+                            ),
                         }
                     }
                     println!("Synced {} pending memories to Sapiens.", synced);
@@ -1367,9 +1372,9 @@ fn main() {
                                             Ok(s) => {
                                                 record_sync_failure(s, "sapiens propose_memory", &e)
                                             }
-                                            Err(_) => debug_diag(&format!(
-                                                "sapiens propose_memory failed: {}",
-                                                e
+                                            Err(db_err) => debug_diag(&format!(
+                                                "sapiens propose_memory failed: {} (db open failed: {})",
+                                                e, db_err
                                             )),
                                         }
                                         "pending"
