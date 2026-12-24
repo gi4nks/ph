@@ -1,4 +1,5 @@
 use crate::config::{resolve_sapiens_scope, resolve_sapiens_token, resolve_sapiens_url, PhConfig};
+use crate::db::redact_secrets;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -35,6 +36,19 @@ pub async fn health_check(cfg: &PhConfig) -> Result<String, String> {
     }
 }
 
+fn redact_json_values(val: Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(redact_secrets(&s)),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_json_values).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact_json_values(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 async fn send_json(
     cfg: &PhConfig,
     method: reqwest::Method,
@@ -46,6 +60,11 @@ async fn send_json(
     let url = format!("{}{}", base, path);
     let mut req = client().request(method, &url);
     if let Some(payload) = body {
+        let payload = if cfg.redact_secrets {
+            redact_json_values(payload)
+        } else {
+            payload
+        };
         req = req.json(&payload);
     }
     if let Some(tok) = resolve_sapiens_token(cfg) {
@@ -114,12 +133,17 @@ pub async fn propose_memory(
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| resolve_sapiens_scope(cfg));
+    let safe_text = if cfg.redact_secrets {
+        redact_secrets(text)
+    } else {
+        text.to_string()
+    };
     send_json(
         cfg,
         reqwest::Method::POST,
         "/v1/proposals",
         Some(json!({
-            "text": text,
+            "text": safe_text,
             "scope": eff_scope,
         })),
     )
@@ -323,5 +347,101 @@ mod tests {
         assert_eq!(missing, vec!["identity.timezone"]);
 
         let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn redacts_outgoing_json_bodies_without_touching_bearer_auth() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = String::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                if let Some(pos) = req.find("\r\n\r\n") {
+                                    let len = req[..pos]
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    if req.len() - pos - 4 >= len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    seen_srv.lock().unwrap().push(req);
+                    let body = r#"{"results":[],"status":"accepted","fact":{}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let token = "sapiens-bearer-token-42";
+        let cfg = PhConfig {
+            sapiens_enabled: true,
+            sapiens_url: Some(format!("http://{}", addr)),
+            sapiens_token: Some(token.into()),
+            ..Default::default()
+        };
+        let secret = "sk-proj-sapiensOutgoingSecret1234567890";
+
+        let _ = search_memories(&cfg, &format!("find {}", secret), 5)
+            .await
+            .unwrap();
+        let _ = propose_memory(&cfg, &format!("note {}", secret), None)
+            .await
+            .unwrap();
+        let _ = set_canonical_fact(&cfg, "note.body", &format!("value {}", secret))
+            .await
+            .unwrap();
+
+        let off = PhConfig {
+            redact_secrets: false,
+            ..cfg.clone()
+        };
+        let _ = propose_memory(&off, &format!("keep {}", secret), None)
+            .await
+            .unwrap();
+
+        let _ = handle.join();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        for req in seen.iter() {
+            assert!(req
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {}", token)));
+        }
+        for req in seen.iter().take(3) {
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            assert!(!body.contains(secret), "secret leaked in body: {}", body);
+            assert!(body.contains("[REDACTED]"));
+        }
+        assert!(seen[3].contains(secret));
     }
 }

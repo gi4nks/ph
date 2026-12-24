@@ -308,7 +308,11 @@ fn e2e_memory_lifecycle_context_and_mcp_stdio() {
     assert!(cred_add.status.success());
     assert!(stdout_str(&cred_add).contains("sync=synced"));
 
-    let mem_list = run_ph(tmp.path(), &["memory", "list", "--project", "e2eproj"], None);
+    let mem_list = run_ph(
+        tmp.path(),
+        &["memory", "list", "--project", "e2eproj"],
+        None,
+    );
     let mem_list_out = stdout_str(&mem_list);
     assert!(mem_list_out.contains("[REDACTED]"));
     assert!(mem_list_out.contains("redb replaces sqlite cleanly"));
@@ -375,7 +379,9 @@ fn e2e_memory_lifecycle_context_and_mcp_stdio() {
     assert!(!save_text.contains(mcp_secret));
 
     let search_resp: Value = serde_json::from_str(lines[6]).unwrap();
-    let search_text = search_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let search_text = search_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(search_text.contains("[REDACTED]"));
     assert!(search_text.contains("mcp saved credential note"));
     assert!(!search_text.contains(mcp_secret));
@@ -581,19 +587,47 @@ fn e2e_ph_db_env_override_and_external_wrap() {
 fn e2e_remote_push_analyze_and_semantic_search_with_mock_servers() {
     use std::io::Read;
     use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
 
     let tmp = tempdir().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_srv = Arc::clone(&captured);
 
     // Start combined mock HTTP server handling both OpenAI-compatible AI and Sapiens endpoints
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
-        // Expect: models, analyze, embed-all, search --semantic, remote status (/live), remote push (propose x2)
-        for _ in 0..7 {
+        // Expect: models, analyze, analyze --save propose, embed-all, search --semantic,
+        // remote status (/live), remote push (pending memory + starred summary)
+        for _ in 0..8 {
             if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = String::new();
                 let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            if let Some(pos) = req.find("\r\n\r\n") {
+                                let len = req[..pos]
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                if req.len() - pos - 4 >= len {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
                 let body = if req.starts_with("GET /v1/models") {
                     r#"{"data":[{"id":"mock-model"}]}"#
                 } else if req.starts_with("POST /v1/chat/completions") {
@@ -605,6 +639,7 @@ fn e2e_remote_push_analyze_and_semantic_search_with_mock_servers() {
                 } else {
                     r#"{"status":"accepted"}"#
                 };
+                captured_srv.lock().unwrap().push(req);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -625,13 +660,41 @@ fn e2e_remote_push_analyze_and_semantic_search_with_mock_servers() {
     assert!(run_ph(tmp.path(), &["sapiens", "url", &base_url], None)
         .status
         .success());
+    let sap_token = "sapiens-bearer-token-e2e";
+    assert!(run_ph(tmp.path(), &["sapiens", "token", sap_token], None)
+        .status
+        .success());
 
-    let payload =
-        r#"{"prompt":"Refactor storage","response":"Moved to redb","cwd":"/tmp/e2e-rem"}"#;
-    assert!(run_ph(tmp.path(), &["hook", "claude"], Some(payload))
+    let hook_secret = "sk-proj-e2eRemotePushSecret1234567890";
+    let payload = format!(
+        r#"{{"prompt":"Refactor storage with {}","response":"Moved to redb","cwd":"/tmp/e2e-rem"}}"#,
+        hook_secret
+    );
+    assert!(run_ph(tmp.path(), &["hook", "claude"], Some(&payload))
         .status
         .success());
     assert!(run_ph(tmp.path(), &["star", "1"], None).status.success());
+
+    // Queue a pending memory while Sapiens is unreachable so remote push sends both
+    // the pending memory and the starred interaction summary.
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    assert!(run_ph(tmp.path(), &["sapiens", "url", &dead_url], None)
+        .status
+        .success());
+    let mem_secret = "ghp_e2eRemotePendingMemorySecret123";
+    let mem_text = format!("pending memory uses {}", mem_secret);
+    let add = run_ph(
+        tmp.path(),
+        &["memory", "add", "--project", "e2e-rem", &mem_text],
+        None,
+    );
+    assert!(add.status.success());
+    assert!(stdout_str(&add).contains("sync=pending"));
+    assert!(run_ph(tmp.path(), &["sapiens", "url", &base_url], None)
+        .status
+        .success());
 
     let models = run_ph(tmp.path(), &["models"], None);
     assert!(stdout_str(&models).contains("mock-model"));
@@ -655,7 +718,48 @@ fn e2e_remote_push_analyze_and_semantic_search_with_mock_servers() {
     assert!(stdout_str(&rem_status).contains("unsynced_starred_interactions=1"));
 
     let rem_push = run_ph(tmp.path(), &["remote", "push", "--all"], None);
+    assert!(stdout_str(&rem_push).contains("memories=1"));
     assert!(stdout_str(&rem_push).contains("starred_interactions=1"));
 
     let _ = handle.join();
+    let requests = captured.lock().unwrap();
+    let proposals: Vec<&str> = requests
+        .iter()
+        .filter(|r| r.starts_with("POST /v1/proposals"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        proposals.len(),
+        3,
+        "expected analyze candidate plus pending memory and starred interaction summary pushes"
+    );
+    for secret in [hook_secret, mem_secret] {
+        for req in requests.iter() {
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            assert!(
+                !body.contains(secret),
+                "raw secret leaked in outgoing Sapiens body: {}",
+                body
+            );
+        }
+    }
+    let bodies = proposals
+        .iter()
+        .map(|r| r.split("\r\n\r\n").nth(1).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(bodies.contains("[REDACTED]"));
+    assert!(bodies.contains("pending memory uses"));
+    assert!(bodies.contains("Refactor storage with"));
+    let auth_header = format!("authorization: bearer {}", sap_token);
+    let authed: Vec<&str> = requests
+        .iter()
+        .filter(|r| r.to_ascii_lowercase().contains(&auth_header))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        authed.len(),
+        3,
+        "bearer auth must stay intact on proposal pushes"
+    );
 }
