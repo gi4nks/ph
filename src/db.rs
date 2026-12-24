@@ -1774,12 +1774,21 @@ mod tests {
         assert!(!pending.truncated);
         assert_eq!(pending.next_offset, None);
 
+        let search_head = store
+            .search_memories_page("memory", Some("ph"), 0, 1000)
+            .unwrap();
+        assert_eq!(search_head.total_scanned, 1005);
+        assert_eq!(search_head.items.len(), 1000);
+        assert!(search_head.truncated);
+        assert_eq!(search_head.next_offset, Some(1000));
+
         let search = store
             .search_memories_page("memory", Some("ph"), 1000, 50)
             .unwrap();
         assert_eq!(search.total_scanned, 1005);
         assert_eq!(search.items.len(), 5);
         assert!(!search.truncated);
+        assert_eq!(search.next_offset, None);
 
         let past_end = store
             .list_memories_page(Some("ph"), false, 1005, 10)
