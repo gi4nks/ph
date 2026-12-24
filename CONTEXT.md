@@ -6,12 +6,13 @@
 - `ph` is a pure-Rust, local-first CLI + MCP stdio server for capturing AI coding interactions, searching them (BM25 + optional hybrid embeddings), and recalling durable project memory with an optional Sapiens remote sync.
 - Single binary, no C dependencies: persistence is an embedded `redb` store at `~/.ph/ph.redb`; networking uses `reqwest` with `rustls` (no OpenSSL).
 - All capture paths (hook, import, wrap) funnel into one `PhStore::record_interaction` pipeline with SHA-256 dedup and secret redaction.
-- Search lives in the same database: an in-DB inverted token index with hand-rolled BM25, optional per-interaction embeddings, and Reciprocal Rank Fusion for hybrid results.
+- Search lives in the same database: a denormalized JSON inverted token index with hand-rolled BM25 (batched single-pass posting writes on ingest, GC of postings and embeddings on cleanup), optional per-interaction embeddings, and Reciprocal Rank Fusion for hybrid results.
+- Paging is explicit: no hidden caps on paginated paths; `Page<T>` reports `total_scanned`, `truncated`, and `next_offset`, with `--limit`/`--offset` in CLI and `offset` in MCP, plus an explicit truncation notice. Scale is bounded by `redb` single-writer throughput and full-row scans per paged query (local-first, thousands to low hundreds of thousands of interactions).
 - Sapiens remote is strictly optional; failures degrade to local-only operation with a pending-sync queue so nothing is lost.
 
 ## Key Modules / Entry Points
 - `src/main.rs` — CLI entry point; subcommands (`version`, `setup`, `hook`, `import`, `wrap`, `search`, `show`, `last`, `star`, `cleanup`, `context`, `memory`, `sapiens`, `config`/`settings`, `status`, `doctor`, `mcp`, `models`, `analyze`, `embed-all`, `sessions`, `timeline`, `export`, `vacuum`, `remote`) plus an `external_subcommand` fallback for `ph <tool> ...`.
-- `src/db.rs` — `PhStore`: redb schema, `record_interaction`, token index, `search_interactions`/`search_memories`/`search_hybrid`, embeddings, pending-sync state.
+- `src/db.rs` — `PhStore`: redb schema, `record_interaction`, token index + cleanup GC, `search_interactions`/`search_memories`/`search_hybrid`, `Page<T>` paged queries (`*_page`), embeddings, pending-sync state.
 - `src/hook.rs` — hook capture adapter (`run_hook`, `project_name_from_cwd`); reads JSON from stdin or `--prompt`/`--response`/`--cwd` flags.
 - `src/importer.rs` — import/wrap adapters (`import_tool`, `wrap_tool`, `parse_jsonl_turns`, `default_tool_paths`, `ImportStats`).
 - `src/mcp.rs` — MCP stdio server (`run_mcp_stdio`); JSON-RPC 2.0 with 5 tools: `search_history`, `get_interaction`, `get_project_context`, `search_memories`, `save_memory`.
@@ -20,7 +21,7 @@
 
 ## Shared Helpers (Reuse First)
 - `PhStore::record_interaction` — the only capture path (SHA-256 context dedup over redacted text); `PhStore` (`open_with_config`) enforces idempotent `redact_secrets` on interactions and `add_memory` under `cfg.redact_secrets`; adapters and `sapiens::propose_memory`/`send_json` redact as defense in depth (ADR-0007).
-- `search_hybrid` / `search_interactions` / `search_memories` — reuse for any recall feature; do not re-implement ranking.
+- `search_hybrid` / `search_interactions` / `search_memories` — reuse for any recall feature; do not re-implement ranking. For paged callers use `Page<T>` APIs (`list_recent_page`, `list_memories_page`, `search_memories_page`, `pending_memories_page`, `list_sessions_page`) and surface `truncated` explicitly.
 - `build_project_context` — reuse for context assembly (CLI `ph context` and MCP `get_project_context`).
 - `resolve_sapiens_url/token/scope` (config) — single source of truth: url requires `sapiens_enabled`, then `PH_SAPIENS_URL` > `SAPIENS_URL` > config; token `PH_SAPIENS_TOKEN` > `SAPIENS_TOKEN` > config; scope `PH_SAPIENS_SCOPE` > config > `"personal"`.
 - `parse_jsonl_turns` / `default_tool_paths` — reuse for any new transcript importer.
@@ -42,7 +43,7 @@
 - [ADR-0005](docs/adr/0005-optional-sapiens-remote.md) — Optional external Sapiens remote with pending-sync fallback (Accepted).
 - [ADR-0006](docs/adr/0006-hook-import-wrap-capture.md) — Hook, import, and wrap capture adapters for AI CLIs (Accepted).
 - [ADR-0007](docs/adr/0007-mandatory-redaction-and-secret-handling.md) — Mandatory store-boundary redaction, extended secret patterns, idempotency, remote payload defense in depth (Accepted).
-- [ADR-0008](docs/adr/0008-concurrency-durability-and-scale.md) — redb single-writer backoff, hook capture durability, Sapiens retries, and observability counters (Accepted).
+- [ADR-0008](docs/adr/0008-concurrency-durability-and-scale.md) — redb single-writer backoff, hook capture durability, Sapiens retries, observability counters, batched JSON postings + index GC, explicit paging and scale limits (Accepted).
 - [ADR-0010](docs/adr/0010-credential-precedence-and-url-safety.md) — Env-first credentials, no secrets on disk, legacy config tolerance, Sapiens URL percent-encoding (Accepted).
 
 <!-- Local dev environment only — remove or comment out for repositories outside this environment -->
