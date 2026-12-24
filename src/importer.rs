@@ -279,6 +279,7 @@ pub fn import_tool(
         }
     };
 
+    store.set_redact_secrets(cfg.redact_secrets);
     let mut stats = ImportStats::default();
     for t in tools {
         let mut files = Vec::new();
@@ -359,6 +360,7 @@ pub fn wrap_tool(
     args: &[String],
     cwd: &Path,
 ) -> Result<i32, String> {
+    store.set_redact_secrets(cfg.redact_secrets);
     let status = Command::new(tool)
         .args(args)
         .current_dir(cwd)
@@ -478,5 +480,32 @@ mod tests {
         assert_eq!(oc_turns.len(), 1);
         assert_eq!(oc_turns[0].0, "OpenCode prompt");
         assert_eq!(oc_turns[0].3.as_deref(), Some("ses_1"));
+    }
+
+    #[test]
+    fn double_redaction_preserves_surrounding_text_and_dedups() {
+        let tmp = tempdir().unwrap();
+        let cfg = PhConfig::default();
+        let store = PhStore::open_with_config(&tmp.path().join("ph.redb"), &cfg).unwrap();
+        let log_path = tmp.path().join("secrets.jsonl");
+        let sample = concat!(
+            r#"{"prompt":"Use token sk-proj-abcdefghijklmnopqrst then call /v1/chat","response":"Bearer abcdef1234567890 succeeded with ghp_abcdefghijklmnop","cwd":"/tmp/app"}"#,
+            "\n"
+        );
+        fs::write(&log_path, sample).unwrap();
+
+        let st1 = import_tool(&store, &cfg, "claude", Some(&log_path), false).unwrap();
+        assert_eq!(st1.inserted, 1);
+
+        let items = store.list_recent(10, None, None).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].prompt, "Use token [REDACTED] then call /v1/chat");
+        assert_eq!(
+            items[0].response,
+            "Bearer [REDACTED] succeeded with [REDACTED]"
+        );
+
+        let st2 = import_tool(&store, &cfg, "claude", Some(&log_path), false).unwrap();
+        assert_eq!(st2.duplicates, 1);
     }
 }

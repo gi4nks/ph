@@ -15,7 +15,7 @@ persisting sensitive material in plaintext.
 ## Decision
 - Local-first: all capture and recall operates against the local `redb` store; no cloud dependency is required for core functionality.
 - Deduplicate captured content by SHA-256 hash (`compute_capture_hash` via `sha2`, over `tool\0workdir\0prompt\0response`) so identical entries are stored once via the `HASHES_TABLE` lookup in `PhStore::record_interaction`.
-- Redact secrets from captured content before storage, gated by `PhConfig::redact_secrets` (default `true`): `redact_secrets` replaces known key patterns (`sk-`, `ghp_`, `glpat-`, `xoxb-`, `AIza`) with `[REDACTED]` in hook/import/wrap adapters before `record_interaction`.
+- Redact secrets from captured content before storage, gated by `PhConfig::redact_secrets` (default `true`): `redact_secrets` replaces known credential patterns with `[REDACTED]` at the `PhStore` boundary, before hashing and persistence (see [ADR-0007](0007-mandatory-redaction-and-secret-handling.md) for patterns and enforcement details).
 - Network access (optional Sapiens sync via `reqwest`, AI enrichment in `src/ai.rs`) is strictly optional and never blocks local capture.
 
 ## Consequences
@@ -24,12 +24,12 @@ persisting sensitive material in plaintext.
 - Neutral: any future sync feature must preserve redaction guarantees end-to-end.
 
 ## Scope/Files (decision → code symbols)
-- `src/db.rs` — `compute_capture_hash`, `redact_secrets`, `PhStore::record_interaction`, `HASHES_TABLE`, `Interaction.capture_hash`.
-- `src/hook.rs` — `run_hook` (calls `redact_secrets` when `cfg.redact_secrets`).
-- `src/importer.rs` — `import_tool`, `wrap_tool` (call `redact_secrets` when `cfg.redact_secrets`).
+- `src/db.rs` — `compute_capture_hash`, `redact_secrets`, `PhStore::record_interaction`, `PhStore::add_memory`, `HASHES_TABLE`, `Interaction.capture_hash`.
+- `src/hook.rs` — `run_hook`; `src/importer.rs` — `import_tool`, `wrap_tool` (idempotent adapter-level redaction).
 - `src/config.rs` — `PhConfig::redact_secrets`, `resolve_db_path` (local-first storage).
 - `Cargo.toml` — `sha2`; `docs/ARCHITECTURE.md` — storage/security overview.
 
-## Audit (2026-12-24) — partial drift on end-to-end redaction
-- `PhStore::record_interaction` itself does **not** redact; callers are responsible. All three interaction adapters (`run_hook`, `import_tool`, `wrap_tool`) do redact under `cfg.redact_secrets`.
-- `PhStore::add_memory` does **not** call `redact_secrets`: `main::Commands::Memory(MemoryCmd::Add)`, `main::Commands::Analyze { save }`, `mcp::handle_tool_call` (`"save_memory"`), `main::MemoryCmd::{Sync, Retry}`, and `main::Commands::Remote(RemoteCmd::Push)` can persist or transmit unredacted memory text via `sapiens::propose_memory`. Partial mitigations exist (`context::build_project_context` filters `sensitivity == "sensitive"` / `scope == "personal"`, and `ph memory add --sensitivity sensitive` skips auto-sync), but the "never persist secrets in plaintext / end-to-end redaction" guarantee is **not enforced for memories or Sapiens proposals**.
+## Redaction enforcement
+Mandatory store-boundary redaction, extended secret patterns, idempotency, and
+remote payload defense in depth are specified in
+[ADR-0007](0007-mandatory-redaction-and-secret-handling.md).

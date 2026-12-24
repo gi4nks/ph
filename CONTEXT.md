@@ -19,7 +19,7 @@
 - `src/sapiens.rs` — optional remote client (health, memory search/propose, canonical facts); `src/ai.rs` — LLM calls incl. `fetch_embedding`; `src/config.rs` — config/env resolution; `src/setup.rs` — hook setup wizard.
 
 ## Shared Helpers (Reuse First)
-- `PhStore::record_interaction` — the only capture path (SHA-256 context dedup); adapters (`run_hook`, `import_tool`, `wrap_tool`) call `redact_secrets` under `cfg.redact_secrets`; memories are not redacted.
+- `PhStore::record_interaction` — the only capture path (SHA-256 context dedup over redacted text); `PhStore` (`open_with_config`) enforces idempotent `redact_secrets` on interactions and `add_memory` under `cfg.redact_secrets`; adapters and `sapiens::propose_memory`/`send_json` redact as defense in depth (ADR-0007).
 - `search_hybrid` / `search_interactions` / `search_memories` — reuse for any recall feature; do not re-implement ranking.
 - `build_project_context` — reuse for context assembly (CLI `ph context` and MCP `get_project_context`).
 - `resolve_sapiens_url/token/scope` (config) — single source of truth: url requires `sapiens_enabled`, then `PH_SAPIENS_URL` > `SAPIENS_URL` > config; token `PH_SAPIENS_TOKEN` > `SAPIENS_TOKEN` > config; scope `PH_SAPIENS_SCOPE` > config > `"personal"`.
@@ -29,7 +29,7 @@
 1. Pure Rust only: no C-linked crates, no external database servers; ship one self-contained binary (ADR-0001).
 2. Local-first: all core capture/recall works offline; network access is optional and never blocks capture (ADR-0002).
 3. Dedup by SHA-256 `capture_hash`; identical content is stored exactly once (ADR-0002).
-4. Secrets are redacted on interaction capture before persistence; `add_memory`/MCP `save_memory`/Sapiens proposals do **not** redact (ADR-0002 drift).
+4. Mandatory redaction at the `PhStore` boundary (`record_interaction` before `compute_capture_hash`, `add_memory` before persistence) plus recursive redaction of outgoing Sapiens JSON bodies; idempotent patterns gated by `PhConfig::redact_secrets` (ADR-0007).
 5. Sapiens sync failures mark records `pending` (`hub_sync_status` / `synced_to_sapiens`) — never drop data (ADR-0005).
 6. MCP exposes exactly five tools (BM25-only `search_history`, formatted-text `get_project_context`, `save_memory` with hardcoded `"normal"` sensitivity); tool failures return `isError: true`, not protocol errors (ADR-0004).
 7. Config secrets resolve env-first (`PH_SAPIENS_URL`/`TOKEN`/`SCOPE`, `PH_API_KEY`) so credentials need not live on disk (ADR-0005).
@@ -41,6 +41,7 @@
 - [ADR-0004](docs/adr/0004-mcp-stdio-server.md) — MCP stdio server exposing five JSON-RPC tools (Accepted).
 - [ADR-0005](docs/adr/0005-optional-sapiens-remote.md) — Optional external Sapiens remote with pending-sync fallback (Accepted).
 - [ADR-0006](docs/adr/0006-hook-import-wrap-capture.md) — Hook, import, and wrap capture adapters for AI CLIs (Accepted).
+- [ADR-0007](docs/adr/0007-mandatory-redaction-and-secret-handling.md) — Mandatory store-boundary redaction, extended secret patterns, idempotency, remote payload defense in depth (Accepted).
 
 <!-- Local dev environment only — remove or comment out for repositories outside this environment -->
 - To publish an HTML report to PicoT, write `.tmp-report-<topic>.html` in the repo root and run `picot-upload .tmp-report-<topic>.html <topic>` (verifies SHA-256 and deletes the local file).
