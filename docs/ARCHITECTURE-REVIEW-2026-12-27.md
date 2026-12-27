@@ -632,20 +632,16 @@ Non-negotiables:
 
 ### 7.1 Working-tree isolation
 
-Commands executed at T8 and their observed output:
+Commands executed at T6 and their observed output:
 
 - `git status --short` →
   ```text
-   M docs/ARCHITECTURE-REVIEW-2026-12-27.md
   ?? PLAN.md
   ?? PROGRESS.md
   ```
-  (the `M` is this final T8 append; flow auto-commits each step per `.flow.toml:14`, so T1–T7 are already committed on `flow/perform-a-read-only-comprehensiv-20261227`).
-- `git diff --name-only` →
-  ```text
-  docs/ARCHITECTURE-REVIEW-2026-12-27.md
-  ```
-- `git diff --name-only 9f63278d97b4eae59da1505c71609f22ce55c687..HEAD` (start-of-run HEAD → current HEAD) →
+  (the report itself is already committed: flow auto-commits each step per `.flow.toml:14`, so T1–T5 are committed on `flow/perform-a-read-only-comprehensiv-20261227`; only the flow-managed `PLAN.md`/`PROGRESS.md` remain untracked in the working tree).
+- `git diff --name-only` → *(empty — no uncommitted changes)*
+- `git diff --name-only 70f2db4c87c331657f5e55764e9d9f756bfc2d9f..HEAD` (start-of-run HEAD → current HEAD) →
   ```text
   docs/ARCHITECTURE-REVIEW-2026-12-27.md
   ```
@@ -664,6 +660,6 @@ Therefore **only this report** (plus flow-managed `PLAN.md`/`PROGRESS.md`) chang
 
 ### 7.4 Final summary & local-native benchmark note
 
-- **End timestamp (UTC)**: 2026-12-27T14:00:27Z (start: 2026-12-27T12:02:09Z; elapsed ≈ 1 h 58 min for T1–T8).
+- **End timestamp (UTC)**: 2026-12-27T14:56:26Z (start: 2026-12-27T14:43:15Z; elapsed ≈ 13 min for T1–T6).
 - **Deliverable**: `docs/ARCHITECTURE-REVIEW-2026-12-27.md` — Sections 1–7: exact LOC/history inventory, evidence rule, full CONTEXT/ADR alignment (0001–0008, 0010; missing 0009 flagged), architecture map across all flows and 7 direct crates, 8 evidence-backed strengths, severity-ordered issues (C1, H1–H5, M1–M6, L1–L3) with `path:line` citations, Impact/Effort/Trade-off table with 3 ready-to-run `flow` prompt blocks, and this verification section.
 - **Profile observation (`local-native`, native:parmenide)**: *inference* — the local-native runner delivered disciplined, source-cited analysis with zero speculative claims and zero accidental edits across 8,735 LOC of Rust/hook surface; wall-clock time was dominated by exhaustive manual line-level re-verification (notably the `docs/ARCHITECTURE.md` audit claims and ADR-0007/0008/0003 boundaries) rather than generation speed, which made the trade-off favorable for a read-only review where false positives are costlier than runtime.
