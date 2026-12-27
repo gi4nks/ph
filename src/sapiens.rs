@@ -1,6 +1,6 @@
 use crate::config::{
-    join_url, percent_encode_path_segment, percent_encode_query_component, resolve_sapiens_scope,
-    resolve_sapiens_token, resolve_sapiens_url, PhConfig,
+    join_url, percent_encode_path_segment, percent_encode_query_component, resolve_redact_secrets,
+    resolve_sapiens_scope, resolve_sapiens_token, resolve_sapiens_url, PhConfig,
 };
 use crate::db::redact_secrets;
 use serde::Serialize;
@@ -90,7 +90,7 @@ async fn send_json(
         .ok_or_else(|| "Sapiens URL not configured (use `ph sapiens url <url>`)".to_string())?;
     let url = join_url(&base, path);
     let payload = body.map(|payload| {
-        if cfg.redact_secrets {
+        if resolve_redact_secrets(cfg) {
             redact_json_values(payload)
         } else {
             payload
@@ -168,7 +168,7 @@ pub async fn propose_memory(
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| resolve_sapiens_scope(cfg));
-    let safe_text = if cfg.redact_secrets {
+    let safe_text = if resolve_redact_secrets(cfg) {
         redact_secrets(text)
     } else {
         text.to_string()

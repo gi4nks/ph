@@ -3,7 +3,7 @@ use ph::{ai, config, context, db, hook, importer, mcp, sapiens, setup};
 use clap::{Parser, Subcommand};
 use config::{
     load_config_from, ph_home_dir, print_version, resolve_db_path, resolve_endpoint,
-    resolve_sapiens_scope, resolve_sapiens_url, save_config_to,
+    resolve_redact_secrets, resolve_sapiens_scope, resolve_sapiens_url, save_config_to,
 };
 use context::build_project_context;
 use db::PhStore;
@@ -702,7 +702,7 @@ fn main() {
                         eprintln!("Usage: ph memory add <content>");
                         std::process::exit(1);
                     }
-                    let text = if cfg.redact_secrets {
+                    let text = if resolve_redact_secrets(&cfg) {
                         db::redact_secrets(&text)
                     } else {
                         text
@@ -1097,7 +1097,7 @@ fn main() {
                 println!(
                     "  {:<25} {}",
                     "security_redact_secrets:".bold(),
-                    if cfg.redact_secrets {
+                    if resolve_redact_secrets(&cfg) {
                         "on".green().to_string()
                     } else {
                         "off".yellow().to_string()
@@ -1428,7 +1428,7 @@ fn main() {
                     }
                     if save {
                         if let Some(cand) = res.memory_candidate.filter(|s| !s.trim().is_empty()) {
-                            let cand = if cfg.redact_secrets {
+                            let cand = if resolve_redact_secrets(&cfg) {
                                 db::redact_secrets(&cand)
                             } else {
                                 cand

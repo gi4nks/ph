@@ -277,8 +277,8 @@ pub fn redact_secrets(input: &str) -> String {
                 out.push_str(REDACTED);
                 i = body_end;
                 replaced_prefix = true;
+                break;
             }
-            break;
         }
         if replaced_prefix {
             continue;
@@ -352,7 +352,7 @@ impl PhStore {
     }
 
     pub fn open_with_config(path: &Path, cfg: &PhConfig) -> Result<Self, String> {
-        Self::open_with_redaction(path, cfg.redact_secrets)
+        Self::open_with_redaction(path, crate::config::resolve_redact_secrets(cfg))
     }
 
     fn open_with_redaction(path: &Path, redact_secrets: bool) -> Result<Self, String> {
@@ -1700,6 +1700,51 @@ mod tests {
         assert_eq!(redact_secrets(ordinary), ordinary);
         let embedded = "not_sk-1234567890abcdef myAKIAIOSFODNN7EXAMPLE";
         assert_eq!(redact_secrets(embedded), embedded);
+    }
+
+    #[test]
+    fn redact_prefix_fallback_and_idempotency() {
+        // sk-proj- tail too short for its own rule, but the sk- fallback applies
+        let fallback = "token=sk-proj-abcdef";
+        let cleaned = redact_secrets(fallback);
+        assert_eq!(cleaned, "token=[REDACTED]");
+        assert_eq!(redact_secrets(&cleaned), cleaned, "must be idempotent");
+
+        // Too short for every rule: preserved verbatim, no partial redaction
+        let short = "sk-12345 xoxb-ab ghp_123 AKIA1234567890abc";
+        assert_eq!(redact_secrets(short), short);
+
+        // Mixed payload: every high-confidence secret redacted, idempotent
+        let mixed = concat!(
+            "a=sk-proj-abcdef1234567890abcdef ",
+            "b=sk-1234567890abcdef ",
+            "c=ghp_abc1234567 ",
+            "d=ordinary-word not_a_secret"
+        );
+        let once = redact_secrets(mixed);
+        assert_eq!(once.matches("[REDACTED]").count(), 3);
+        assert!(once.contains("d=ordinary-word not_a_secret"));
+        assert_eq!(redact_secrets(&once), once, "must be idempotent");
+    }
+
+    #[test]
+    fn redaction_happens_before_capture_hash() {
+        let tmp = tempdir().unwrap();
+        let store = PhStore::open(&tmp.path().join("ph.redb")).unwrap();
+        let secret = "sk-proj-abcdef1234567890abcdef";
+        let (id, _) = store
+            .record_interaction("claude", "ph", "/w", &format!("k={secret}"), "r", None)
+            .unwrap();
+        let rec = store.get_interaction(id).unwrap().unwrap();
+        assert_eq!(rec.prompt, "k=[REDACTED]");
+        assert_eq!(
+            rec.capture_hash,
+            compute_capture_hash("claude", "/w", "k=[REDACTED]", "r")
+        );
+        assert_ne!(
+            rec.capture_hash,
+            compute_capture_hash("claude", "/w", &format!("k={secret}"), "r")
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::config::PhConfig;
+use crate::config::{resolve_redact_secrets, PhConfig};
 use crate::db::{redact_secrets, PhStore};
 use crate::hook::project_name_from_cwd;
 use serde_json::Value;
@@ -279,7 +279,7 @@ pub fn import_tool(
         }
     };
 
-    store.set_redact_secrets(cfg.redact_secrets);
+    store.set_redact_secrets(resolve_redact_secrets(cfg));
     let mut stats = ImportStats::default();
     for t in tools {
         let mut files = Vec::new();
@@ -324,12 +324,12 @@ pub fn import_tool(
                 } else {
                     project_name_from_cwd(Path::new(&workdir))
                 };
-                let prompt = if cfg.redact_secrets {
+                let prompt = if resolve_redact_secrets(cfg) {
                     redact_secrets(&raw_p)
                 } else {
                     raw_p
                 };
-                let response = if cfg.redact_secrets {
+                let response = if resolve_redact_secrets(cfg) {
                     redact_secrets(&raw_r)
                 } else {
                     raw_r
@@ -360,7 +360,7 @@ pub fn wrap_tool(
     args: &[String],
     cwd: &Path,
 ) -> Result<i32, String> {
-    store.set_redact_secrets(cfg.redact_secrets);
+    store.set_redact_secrets(resolve_redact_secrets(cfg));
     let status = Command::new(tool)
         .args(args)
         .current_dir(cwd)
@@ -376,7 +376,7 @@ pub fn wrap_tool(
     } else {
         args.join(" ")
     };
-    let prompt = if cfg.redact_secrets {
+    let prompt = if resolve_redact_secrets(cfg) {
         redact_secrets(&raw_prompt)
     } else {
         raw_prompt

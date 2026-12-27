@@ -1,4 +1,4 @@
-use crate::config::PhConfig;
+use crate::config::{resolve_redact_secrets, PhConfig};
 use crate::db::{redact_secrets, PhStore};
 use serde_json::Value;
 use std::io::{self, IsTerminal, Read};
@@ -48,7 +48,7 @@ fn run_hook_with_stdin(
     stdin_raw: &str,
     default_cwd: &Path,
 ) -> Result<(), String> {
-    store.set_redact_secrets(cfg.redact_secrets);
+    store.set_redact_secrets(resolve_redact_secrets(cfg));
     let parsed: Option<Value> = if !stdin_raw.trim().is_empty() {
         serde_json::from_str(stdin_raw).ok()
     } else {
@@ -110,12 +110,12 @@ fn run_hook_with_stdin(
         })
         .map(str::to_string);
 
-    let prompt = if cfg.redact_secrets {
+    let prompt = if resolve_redact_secrets(cfg) {
         redact_secrets(&prompt_raw)
     } else {
         prompt_raw
     };
-    let response = if cfg.redact_secrets {
+    let response = if resolve_redact_secrets(cfg) {
         redact_secrets(&response_raw)
     } else {
         response_raw

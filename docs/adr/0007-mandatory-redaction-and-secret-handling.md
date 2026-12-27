@@ -30,6 +30,21 @@ addition to (not instead of) adapter-level redaction:
    - `PhStore::add_memory` redacts `content` before constructing `MemoryRecord`
      and persisting, so `sync_status` reflects the stored (redacted) text.
    - `PhConfig::redact_secrets = false` disables store redaction explicitly.
+   - **Env override** (`PH_REDACT_SECRETS`, resolved by
+     `config::resolve_redact_secrets`): deterministic precedence
+     `PH_REDACT_SECRETS` > `PhConfig::redact_secrets`. Recognized values
+     (trimmed, case-insensitive): `1`/`true`/`yes`/`on` enable, `0`/`false`/
+     `no`/`off` disable; empty or unrecognized values fall back to the config
+     value. The resolved value is applied by `PhStore::open_with_config` and
+     by every adapter (`hook`, `import`, `wrap`, `mcp`, `memory add`,
+     `analyze --save`, Sapiens payloads), so a per-process opt-out works
+     without racing `~/.ph/config.json` writes.
+   - **Hash identity and historical rows**: `compute_capture_hash` is computed
+     over the *effective* (resolved) text, so toggling the flag changes the
+     `capture_hash` identity of the same raw content — the same prompt
+     captured with redaction on and off yields two distinct rows. Toggling
+     never re-redacts already persisted rows; historical data requires a
+     deliberate re-redaction pass.
 2. **Extended patterns** (`db::redact_secrets`, replacing matches with
    `[REDACTED]`):
    - Prefix rules with minimum tail lengths and token-boundary checks:
@@ -62,12 +77,14 @@ addition to (not instead of) adapter-level redaction:
   artifacts or false positives on ordinary tokens.
 - Negative: pattern-based redaction cannot detect arbitrarily formatted
   credentials; maintaining prefixes and length constraints is an ongoing task.
-- Neutral: users can opt out with `security_redact_secrets = false`, which
-  disables store and remote-payload redaction as well as adapter redaction.
+- Neutral: users can opt out with `security_redact_secrets = false` or the
+  `PH_REDACT_SECRETS` env override (env wins), which disables store and
+  remote-payload redaction as well as adapter redaction; toggling changes
+  `capture_hash` identity and does not re-redact persisted rows.
 
 ## Scope/Files (decision → code symbols)
 - `src/db.rs` — `redact_secrets`, `SECRET_PREFIXES`, `REDACTED`, `PhStore` (`redact_secrets`, `open_with_config`, `set_redact_secrets`, `redact_secrets_enabled`), `record_interaction`, `add_memory`, `compute_capture_hash`, unit tests in `db::tests`.
-- `src/config.rs` — `PhConfig::redact_secrets`.
+- `src/config.rs` — `PhConfig::redact_secrets`, `resolve_redact_secrets` (`PH_REDACT_SECRETS` env override).
 - `src/hook.rs` — `run_hook`; `src/importer.rs` — `import_tool`, `wrap_tool` (idempotent adapter-level redaction).
 - `src/main.rs` — `PhStore::open_with_config` call-sites, `Commands::Memory(MemoryCmd::Add)`, `Commands::Analyze { save }`.
 - `src/mcp.rs` — `handle_tool_call` (`save_memory`).
