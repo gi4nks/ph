@@ -200,4 +200,53 @@ Dev-dependency: `tempfile` 3 (`Cargo.toml:17–18`).
 
 - **Makefile** targets: `build`, `dev`, `test` (`cargo test`), `lint` (`cargo clippy --all-targets -- -D warnings`), `fmt` (`cargo fmt --check`), `install` (`cargo install --path . --force`), `package` (tarball + sha256 into `dist/`), `release-{patch,minor,major,auto}` (lint+test then `scripts/bump-version.py`, commit & tag) — `Makefile:31–71`.
 - **CI** (`.github/workflows/ci.yml`): on push/PR to `main`, matrix `ubuntu-latest` + `macos-latest`; steps: checkout → stable toolchain (clippy, rustfmt) → `Swatinem/rust-cache@v2` → `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` → `cargo test` → `cargo build --release`.
-- **Release** (`.github/workflows/release.yml`): on `v*` tags or manual dispatch; builds `linux-x86_64` (ubuntu) and `macos-universal` (macos-15-intel, targets `aarch64-apple-darwin x86_64-apple-darwin`), packages `ph` + README/CHANGELOG + `hooks/` into `dist/*.tar.gz` with `.sha256`, uploads artifacts, then `softprops/action-gh-release@v2` publishes the GitHub Release with generated notes. Non-ubuntu legs are `continue-on-error` (release.yml:11).
+- **Release** (`.github/workflows/release.yml`): on `v*` tags or manual dispatch; builds `linux-x86_64` (ubuntu) and `macos-universal` (macos-15-intel, targets `aarch64-apple-darwin x86_64-apple-darwin`), packages `ph` + README/CHANGELOG + `hooks/` into `dist/*.tar.gz` with `.sha256`, uploads artifacts, then `softprops/action-gh-release@v2` publishes the GitHub Release with generated notes. Non-ubuntu legs are `continue-on-error` (release.yml:11).## 4. Verified Strengths
+
+Every item below is backed by an exact `path:line` citation or a named test in this repository; no claim is inferred.
+
+### 4.1 Zero CGO, single self-contained binary
+
+- The dependency set is pure Rust: `clap`, `redb`, `reqwest` (with `rustls-tls`), `serde`/`serde_json`, `sha2`, `tokio`, `owo_colors` (`Cargo.toml`); no C/C++ build scripts, no Node/SQLite runtime.
+- The whole product ships as one binary: entry `fn main` in `src/main.rs`, library surface only 9 LOC (`src/lib.rs`), and the release pipeline packages a single `ph` executable plus docs/hooks (`Makefile` `package` target; `.github/workflows/release.yml` builds `linux-x86_64` and `macos-universal` artifacts).
+- TLS is rustls-based via `reqwest` (`Cargo.toml`), avoiding OpenSSL system dependencies — consistent with ADR-0001.
+
+### 4.2 Mandatory store-boundary redaction
+
+- Redaction is enforced *inside* the persistence layer, not left to callers: `PhStore` carries a `redact_secrets_override: AtomicU8` (`src/db.rs:109`), initialized from config at open time (`open_with_redaction`, `src/db.rs:358,396`), and every write path funnels through `apply_redaction` (`src/db.rs:438`) before hashing/inserting — `record_interaction` (`src/db.rs:446`) and `add_memory` (`src/db.rs:768`).
+- The redactor itself is a hand-rolled byte scanner covering PEM private-key blocks (`pem_header_end`/`pem_block_end`, `src/db.rs:161–231`), `Bearer ` tokens (`src/db.rs:246–256`), and 10 provider prefixes with boundary checks and length/uppercase validation (`SECRET_PREFIXES`, `src/db.rs:139–150`; `redact_secrets`, `src/db.rs:233`).
+- Defense in depth on the remote side: Sapiens payloads are re-redacted before transmission via `redact_json_values` (`src/sapiens.rs:70`, applied in `send_json`).
+- Regression-tested: `store_redacts_at_boundary_and_hashes_redacted_text` (`src/db.rs:1465`), `store_redaction_covers_token_index_and_is_idempotent` (`src/db.rs:1596`), `redaction_preserves_non_secrets_and_boundaries` (`src/db.rs:1697`), `redacts_secrets_and_preserves_normal_tokens` (`src/db.rs:1418`), `open_with_config_governs_boundary_redaction` (`src/db.rs:1533`).
+
+### 4.3 Deterministic SHA-256 dedup
+
+- `compute_capture_hash` hashes `tool \0 workdir \0 prompt \0 response` with SHA-256 into a 64-char hex digest (`src/db.rs:119–133`) — deterministic and collision-resistant.
+- Dedup is enforced transactionally at the store boundary: the hash is computed *after* redaction (`src/db.rs:457`), looked up in `capture_hashes` (`src/db.rs:463`, table def `src/db.rs:20`), and inserted on first write (`src/db.rs:498`), so re-captures of identical (already-redacted) content are no-ops.
+- Because hashing happens post-redaction, dedup is stable even when the same secret appears in different plaintext forms — verified by `store_redacts_at_boundary_and_hashes_redacted_text` (`src/db.rs:1465`) and the e2e dedup path `e2e_setup_hook_dedup_search_show_star_and_cleanup` (`tests/e2e.rs:93`).
+
+### 4.4 In-DB BM25 + RRF hybrid search
+
+- A real BM25 inverted index lives in redb: token index table `token_index` (`src/db.rs:21`), tokenizer (`tokenize`, `src/db.rs:293`), and BM25 scoring with idf and k1/b length normalization computed in-database (`search_interactions`, `src/db.rs:590`, scoring at `src/db.rs:617–653`) — no external search engine.
+- Hybrid search fuses BM25 with cosine-similarity over stored embeddings via Reciprocal Rank Fusion (k = 60) in `search_hybrid` (`src/db.rs:1002`, RRF at `src/db.rs:1050–1063`); embeddings stored per interaction (`EMBEDDINGS_TABLE`, `src/db.rs:22`).
+- Tested: `deduplicates_records_and_searches_with_bm25` (`src/db.rs:1272`) and `hybrid_search_fuses_bm25_and_cosine_embeddings_via_rrf` (`src/db.rs:1385`).
+
+### 4.5 Hook coverage across five agent tools
+
+- Native shell adapters exist for all five supported tools: `hooks/claude/ph-hook.sh`, `hooks/codex/ph-hook.sh`, `hooks/gemini/ph-hook.sh`, `hooks/agy/ph-hook.sh` (each piping stdin into `ph hook <tool> --workdir ...`, e.g. `hooks/claude/ph-hook.sh:15`, `hooks/codex/ph-hook.sh:15`, `hooks/gemini/ph-hook.sh:14`, `hooks/agy/ph-hook.sh:14`), plus a TypeScript OpenCode plugin (`hooks/opencode/ph-plugin.ts`) that spawns `ph hook opencode` and surfaces spawn errors (`hooks/opencode/ph-plugin.ts:85`).
+- All adapters converge on one hardened Rust path: `run_hook`/`run_hook_with_stdin` (`src/hook.rs:15,41`) which parses JSON payloads, extracts prompt/response/cwd/session, applies config-driven redaction (`src/hook.rs:104–112`), and records through the redacting store — so every tool gets identical boundary guarantees.
+- The OpenCode payload contract is regression-tested against the real plugin JSON shape (`captures_opencode_plugin_json_payload`, `src/hook.rs:129`).
+
+### 4.6 Explicit paging on read paths
+
+- Read APIs return an explicit `Page<T>` with `total_scanned`, `truncated`, and `next_offset` (`src/db.rs:56–62`), built by `page_from_all` (`src/db.rs:64`).
+- Paged store methods: `list_recent_page` (`src/db.rs:559`), `pending_memories_page` (`src/db.rs:941`), `search_memories_page` (`src/db.rs:865`) — callers get bounded, resumable reads rather than unbounded materialization.
+
+### 4.7 Pending-sync durability and failure observability
+
+- Sapiens sync failures never lose data: failures are recorded durably via `record_sync_failure` (`src/db.rs:1208`) and dropped captures via `record_dropped_capture` (`src/db.rs:1204`), both persisted as counters in the `meta` table (`src/db.rs:17–18`) and surfaced through `stats` (`src/db.rs:1212`) in `ph status` (`src/main.rs:1180–1191`).
+- Outbound HTTP is retry-bounded with backoff (`send_with_retry`, `src/sapiens.rs:28`, `SAPIENS_RETRY_ATTEMPTS`/`SAPIENS_RETRY_BASE_MS` at `src/sapiens.rs:16–17`), and redb open contention is handled with jittered bounded backoff (`OPEN_RETRY_BUDGET`/`open_backoff`, `src/db.rs:13–15,308–322`).
+
+### 4.8 Env-first credentials, secrets never re-persisted
+
+- Credential resolution is environment-first: `PH_API_KEY`/`PH_SAPIENS_TOKEN`/`PH_SAPIENS_URL`/`SAPIENS_URL` take precedence over config values (`resolve_sapiens_token`, `src/config.rs:160–161`; `resolve_sapiens_url`, `src/config.rs:152`), and `PH_HOME`/`PH_DB` override home/db locations (`src/config.rs:89,101`).
+- Secrets found in legacy `config.json` (`apiKey`, `sapiensToken`) are loaded but **never written back**: `skip_serializing` + legacy-deserializer fields (`src/config.rs:19–24,36–41`) with a deprecation warning pointing to env vars (`src/config.rs:56`).
+- Enforced by test: `never_serializes_secrets_and_loads_legacy_config` (`src/config.rs:290`) asserts the saved file contains neither the legacy secret values nor the `api_key`/`sapiens_token` keys, and that the file mode is `0600` on unix (`src/config.rs:117–121`).
