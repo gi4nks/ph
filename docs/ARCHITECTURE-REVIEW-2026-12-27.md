@@ -394,3 +394,154 @@ Severity-ordered, with exact `file:line`, verified impact, effort (S/M/L), and t
 - **Verified impact**: Documentation understates redaction coverage while overstating some historical defects; the storage-schema misstatement misleads anyone extending the BM25 index; the missing `0009` leaves an unexplained numbering gap in the decision record.
 - **Effort**: S (single documentation refresh plus an ADR-0009 tombstone or renumbering note).
 - **Trade-off**: None — documentation-only correction preserving the audit trail.
+
+## 6. High-Value Improvement Opportunities
+
+The table below translates the Section 5 findings into actionable work, ordered by value density (impact relative to effort). Effort uses the same S/M/L scale as Section 5; every row cites its finding IDs and the exact `path:line` / ADR anchors so each item can be turned into a `flow` task without re-discovery. *Inference*: priorities reflect local-first single-user durability and secret safety, not multi-tenant scale.
+
+### 6.1 Impact / Effort / Trade-off matrix
+
+| Priority | Opportunity (findings) | Impact | Effort | Trade-off | Key files / ADRs |
+|---|---|---|---|---|---|
+| P0 | Fix redactor prefix ordering (`break` suppression), broaden high-confidence credential patterns, and add idempotency + false-positive regression tests (H1) | **High** — closes the primary ADR-0007 secret-leak path across `interactions`, `token_index`, `memories`, and Sapiens payloads | S | Slightly more text rewritten in edge cases; overly broad patterns risk false positives, so keep format/length constraints | `src/db.rs:139-256`, `docs/adr/0007-mandatory-redaction-and-secret-handling.md` |
+| P0 | Add optional `sensitivity` to MCP `save_memory` and apply the `sensitive` auto-sync guard (H2) | **High** — removes a real cross-boundary inconsistency where MCP-saved sensitive memories are proposed to `/v1/proposals` while CLI-saved ones are withheld (ADR-0007) | S | Backward-compatible schema extension; clients must opt in to tagging; sensitive records remain local-only | `src/mcp.rs:117-129,218-253`, `src/main.rs:705-712`, ADR-0007 |
+| P0 | Add `PH_REDACT_SECRETS` env override with deterministic precedence and document dedup/re-redaction consequences (H3) | **High** — enables atomic per-hook/CI control without racing `~/.ph/config.json` writes; makes hash instability explicit | S | A globally exported opt-out can persist raw secrets; historical rows still need a deliberate re-redaction pass (M) | `src/config.rs:40,89,107-121,148-177`, `src/db.rs:425-436,455-457`, ADR-0007 |
+| P1 | Bound imports, hook stdin, and remote push loops; propagate skipped-record errors to `record_dropped_capture` (H5) | **High** — eliminates OOM on large `ph import all` / `hook` stdin, removes unbounded ~30 s/record offline sync stalls, ends silent capture loss | S–M | Bounded batch cursors add state and extra transactions; truncating stdin/import caps unusually large inputs | `src/importer.rs:23-35,129,139-141,302-304,386-393`, `src/hook.rs:24-27`, `src/main.rs:822-843,1282-1332`, `src/db.rs:559-588,941-958` |
+| P1 | Improve `token_index` ingest locality, add schema version + migration path and ACID backup guidance (H4) | **High** — shortens the redb write-lock window under concurrent hook bursts; gives future schema changes a supported upgrade path | M | Changing postings layout requires migrating existing `~/.ph/ph.redb`; a shorter retry budget trades fewer waits for more dropped captures | `src/db.rs:12-14,16-23,333-423,510-530,1137-1139`, `hooks/claude/ph-hook.sh:41-51`, ADR-0008 |
+| P1 | Per-term BM25 IDF, cap query tokens and MCP `limit`, Unicode-aware tokenizer (M1) | **Medium-High** — restores ADR-0003 relevance semantics for multi-term and CJK queries; bounds pathological search cost | S–M | Unicode tokenization invalidates existing `token_index` postings (needs re-index); query caps may truncate long search strings | `src/db.rs:293-311,590-664`, `src/mcp.rs:184`, ADR-0003 |
+| P2 | Store embedding dimension/model metadata, invalidate vectors on redaction/model change, bound hybrid scan (M2) | **Medium-High** — turns silent 0.0 cosine degradation into a diagnosed state; avoids stale vectors derived from unredacted text | M | Re-embedding incurs external LLM API calls; exact scan stays simplest for local corpora | `src/db.rs:313-331,980-1071`, `src/main.rs:1486-1521`, ADR-0003 |
+| P2 | Validate Sapiens URL scheme/host and warn on bearer token over plaintext HTTP; fix `ph setup` token hint (M6) | **Medium-High** — prevents credential exfiltration to a misconfigured or attacker-influenced URL (ADR-0010) | S–M | HTTPS-only or host allowlists break local `http://localhost:8787` tests and private-LAN deployments | `src/config.rs:148-167,211-218`, `src/sapiens.rs:83-120,252-278`, `src/setup.rs:462-511`, ADR-0010 |
+| P2 | Prune OpenCode `sessions` map, clear `flushed` on failure, add `trap` temp cleanup and bounded hook stdin (M4) | **Medium** — stops unbounded memory growth in long-running hosts and makes failed captures retryable | S | Synchronous retries add latency to host hook points (duplicate captures are safe under SHA-256 dedup); stdin caps truncate huge prompts | `hooks/opencode/ph-plugin.ts:17,106-118`, `hooks/claude/ph-hook.sh:2-3,23-51`, ADR-0006 |
+| P2 | Validate JSON-RPC 2.0 `id`/`method`/`params`, add `ping`/version negotiation, bound stdin lines, optional project allowlist (M5) | **Medium** — removes protocol deviations and offers an explicit consent boundary for untrusted MCP agents | S–M | Strict validation can reject permissive clients; authorization prompts add friction to the local-first workflow | `src/mcp.rs:17,37-59,133-169,179-253`, ADR-0004 |
+| P3 | Add shell-hook and TS-plugin runtime e2e, MCP bounds, and Sapiens URL-precedence tests (L2) | **Medium** — prevents recurrence of the historical `spawn('ph', ['log'], ...)` and `PH_DEBUG` regressions | M | Executing the TS plugin in CI needs Node or a `@opencode-ai/plugin` stub, adding a non-Rust dependency to an otherwise pure-Rust pipeline (ADR-0001) | `tests/e2e.rs:45,495-513,541-549,994-1039`, `hooks/opencode/ph-plugin.ts` |
+| P3 | Minimal stderr diagnostic facade, per-tool failure counters, and timestamps (L1) | **Low-Medium** — makes intermittent hook bursts and remote sync outages diagnosable without `PH_DEBUG` re-runs | M | Logging must stay on stderr (stdout is the MCP JSON-RPC channel) and risks noisy host hook transcripts | `src/mcp.rs:18,148-155,242-246`, `src/importer.rs:139-141,386-393`, `src/main.rs:1180-1191`, `src/db.rs:1204-1212` |
+| P3 | Refresh `docs/ARCHITECTURE.md` audit table and add ADR-0009 tombstone (M3, L3) | **Low-Medium** — removes false stale claims and schema misstatements that could misdirect future fixes | S | Documentation-only; preserve the 2026-12-24 audit trail | `docs/ARCHITECTURE.md:14,39,48,50,59-62`, `docs/adr/` (0009 missing) |
+
+### 6.2 Ready-to-run `flow` prompt blocks
+
+Each block below is self-contained: paste it verbatim as a `flow` goal (with `--bump skip` and the repo's `local-native` profile as appropriate). They deliberately do **not** bundle unrelated P1/P2 work so each stays within a small, verifiable diff.
+
+#### Block A — Close the ADR-0007 redaction gaps (H1, H2, H3)
+
+```text
+Spec: Close the remaining ADR-0007 secret-redaction gaps across the PhStore
+boundary, MCP memory ingestion, and configuration precedence. Scope is strictly
+src/db.rs, src/config.rs, src/mcp.rs, src/main.rs, src/hook.rs, src/importer.rs,
+src/sapiens.rs, tests/e2e.rs, docs/adr/0007-mandatory-redaction-and-secret-handling.md,
+and CONTEXT.md; do not edit Cargo.toml, .flow.toml, or PROGRESS.md.
+
+Goal:
+1. In src/db.rs::redact_secrets, remove the prefix-match `break` that suppresses
+   shorter-prefix fallback (the sk- / sk-proj- class), broaden high-confidence
+   credential patterns with format/length constraints and no false positives on
+   ordinary tokens, and assert idempotency
+   (redact_secrets(redact_secrets(x)) == redact_secrets(x)) plus redaction-before-
+   compute_capture_hash in unit tests.
+2. Add an optional `sensitivity` field to the MCP `save_memory` inputSchema in
+   src/mcp.rs (defaulting to "normal"), honor sensitivity == "sensitive" by
+   skipping sapiens::propose_memory exactly as Commands::Memory(MemoryCmd::Add)
+   does in src/main.rs, and verify no sensitive MCP memory reaches /v1/proposals.
+3. Add PH_REDACT_SECRETS env override resolved with deterministic precedence in
+   src/config.rs, wire it through PhStore::open_with_config and all adapters,
+   and document in ADR-0007 / CONTEXT.md that toggling the flag changes
+   compute_capture_hash identity and does not re-redact already persisted rows.
+
+Non-negotiables:
+- Pure Rust, single self-contained binary; no C-linked crates (ADR-0001).
+- Keep mandatory store-boundary redaction at src/db.rs before hashing and
+  persistence, and keep recursive Sapiens outgoing JSON redaction (ADR-0007).
+- MCP exposes exactly five tools; errors remain isError: true (ADR-0004).
+- Local-first operation works offline; capture and recall never depend on Sapiens
+  (ADR-0002, ADR-0005).
+- Tests isolate state in tempfile::tempdir with PH_HOME/PH_DB overrides and never
+  mutate real ~/.ph/ph.redb or ~/.ph/config.json.
+- Prefer surgical edits; per-task Verify uses targeted cargo test/cargo check,
+  leaving cargo fmt --check and clippy to flow complete.
+```
+
+#### Block B — Make hook captures durable, bounded, and migration-ready (H4, H5, M4, L2)
+
+```text
+Spec: Harden hook-capture durability and bound unbounded reads/imports/pushes
+under ADR-0008 and ADR-0006. Scope is strictly src/db.rs, src/main.rs,
+src/hook.rs, src/importer.rs, src/sapiens.rs, hooks/*/ph-hook.sh,
+hooks/opencode/ph-plugin.ts, tests/e2e.rs, and
+docs/adr/0008-concurrency-durability-and-scale.md; do not edit Cargo.toml,
+.flow.toml, or PROGRESS.md.
+
+Goal:
+1. Add a schema version key + migration entry point in META_TABLE
+   (src/db.rs) and improve token_index postings ingest locality so
+   record_interaction no longer scans the entire TOKEN_INDEX_TABLE vocabulary
+   inside the redb write transaction; keep the bounded jittered open-retry
+   backoff and expose any migration failure through Commands::Hook diagnostics.
+2. Bound hook stdin (src/hook.rs) and collect_files / fs::read_to_string /
+   parse_jsonl_turns in src/importer.rs with explicit byte, line, and file-count
+   caps; propagate wrap_tool's record_interaction error and import_tool's
+   per-file/line skips through record_dropped_capture instead of silent continue.
+3. Replace pending_memories_page(0, usize::MAX) / unsynced_starred_interactions
+   full materialization in ph memory sync and ph remote push (src/main.rs) with
+   bounded offset-cursor pages, keeping Sapiens local-first pending semantics.
+4. In hooks/opencode/ph-plugin.ts, prune the `sessions` map after flush and
+   clear `flushed` when the ph hook spawn fails; in hooks/*/ph-hook.sh, add trap
+   cleanup for the PH_DEBUG mktemp stderr file and preserve POSIX sh
+   compatibility for gemini/agy plus stdout protocol output for codex/agy.
+5. Extend tests/e2e.rs to execute native shell hooks under an isolated PH_HOME
+   with PH_DEBUG=1 and add a Node/shell structural check for the TS plugin paths
+   (chat.message, experimental.text.complete, event, flushSession retry).
+
+Non-negotiables:
+- Pure Rust single binary, redb embedded store only; no SQLite / C deps
+  (ADR-0001, ADR-0008).
+- Detached fire-and-forget shell hooks remain by default; PH_DEBUG surfaces
+  diagnostics and propagates non-zero ph exit (ADR-0006, ADR-0008).
+- Preserve SHA-256 capture_hash dedup and store-boundary redaction (ADR-0002,
+  ADR-0007); never let a dropped capture become a silent success counter.
+- Per-task Verify uses targeted cargo test / bash -n / sh -n / node --check;
+  leave global fmt, clippy, and full suite to flow complete.
+```
+
+#### Block C — Fix search relevance, remote credential safety, and doc drift (M1, M2, M3, M5, M6, L3)
+
+```text
+Spec: Correct BM25/RRF relevance and bounds, harden Sapiens URL/credential
+handling and MCP JSON-RPC conformance, and refresh stale architecture
+documentation. Scope is strictly src/db.rs, src/config.rs, src/mcp.rs,
+src/main.rs, src/sapiens.rs, src/setup.rs, docs/ARCHITECTURE.md,
+docs/adr/0003-hybrid-search-and-bounded-context.md,
+docs/adr/0004-mcp-stdio-server.md,
+docs/adr/0010-sapiens-integration-and-credential-safety.md, tests/e2e.rs,
+and CONTEXT.md; do not edit Cargo.toml, .flow.toml, or PROGRESS.md.
+
+Goal:
+1. Replace the single shared base_idf in src/db.rs::search_interactions with
+   per-term IDF matching ADR-0003, cap query token count and MCP `limit`
+   (src/mcp.rs) before limit * 2, and add a Unicode-aware tokenizer with a
+   re-index note (or explicitly document an ASCII-only limitation).
+2. Record embedding dimension/model metadata in src/db.rs::store_embedding,
+   invalidate embeddings on redaction/model change, and stop treating dimension
+   mismatch as a silent 0.0 cosine score in search_hybrid.
+3. Require an http(s):// scheme in resolve_sapiens_url (src/config.rs), warn
+   when PH_SAPIENS_TOKEN/SAPIENS_TOKEN would be sent over plaintext HTTP to a
+   non-loopback host, keep bearer_auth functional for local development
+   (tests/e2e.rs), and correct the "saved (Enter to keep)" token hint in
+   src/setup.rs given skip_serializing on PhConfig::sapiens_token (ADR-0010).
+4. Validate JSON-RPC id/method/params in src/mcp.rs, emit -32600/-32602,
+   handle ping and initialize version negotiation without hardcoding
+   2024-11-05, bound stdin line length, and keep exactly five tools with
+   isError: true results (ADR-0004).
+5. Refresh docs/ARCHITECTURE.md (token_index value type, SECRET_PREFIXES,
+   Capture Adapters audit claims at :48/:50/:59-62) and add an ADR-0009 tombstone
+   or renumbering note; keep CONTEXT.md under 100 lines.
+
+Non-negotiables:
+- Pure Rust, single self-contained binary (ADR-0001); local-first offline
+  operation always works (ADR-0002), Sapiens failures degrade to pending
+  without dropping data (ADR-0005, ADR-0010).
+- Env-first credentials: never re-persist Sapiens tokens to config.json
+  (src/config.rs skip_serializing); keep redaction on outgoing JSON only, not
+  the Authorization header (ADR-0007).
+- Tests isolate state in tempfile::tempdir / PH_HOME / PH_DB overrides.
+- Prefer surgical edits; per-task Verify uses targeted cargo test/cargo check,
+  leaving cargo fmt --check and clippy to flow complete.
+```
