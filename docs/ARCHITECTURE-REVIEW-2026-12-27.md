@@ -61,4 +61,73 @@ Hook adapters (`wc -l hooks/*/* hooks/opencode/ph-plugin.ts`):
 
 ### 1.4 Scope of analysis
 
-Inputs (all read-only): `CONTEXT.md`, `AGENTS.md`, `README.md`, `CHANGELOG.md`, `.flow.toml`, `Makefile`, `Cargo.toml`, `docs/ARCHITECTURE.md`, all ADRs in `docs/adr/` (`0001`–`0008`, `0010`; **note: ADR `0009` is missing from the index**), `docs/hooks.md`, `docs/ph-manual.md`, all of `src/`, `hooks/`, `tests/`, and git history. Subsequent sections map each ADR to verified code, produce the architecture map, and list severity-ordered findings with exact `file:line` citations.
+Inputs (all read-only): `CONTEXT.md`, `AGENTS.md`, `README.md`, `CHANGELOG.md`, `.flow.toml`, `Makefile`, `Cargo.toml`, `docs/ARCHITECTURE.md`, all ADRs in `docs/adr/` (`0001`–`0008`, `0010`; **note: ADR `0009` is missing from the index**), `docs/hooks.md`, `docs/ph-manual.md`, all of `src/`, `hooks/`, `tests/`, and git history. Subsequent sections map each ADR to verified code, produce the architecture map, and list severity-ordered findings with exact `file:line` citations.## 2. Context & ADR Alignment Status
+
+### 2.1 Context documents — claims vs. verified reality
+
+| Document | Key claims | Verification |
+|---|---|---|
+| `CONTEXT.md` | Pure-Rust single binary; local-first capture with SHA-256 dedup + mandatory redaction; in-DB BM25/RRF; MCP stdio with 5 tools; optional Sapiens remote. | Verified: `Cargo.toml` deps are pure Rust (`redb`, `rustls` via `reqwest`); symbols cited in §2.2 exist at the referenced paths. |
+| `AGENTS.md` | Contributor rules: `cargo fmt` + `cargo clippy -D warnings` clean; no new heavy deps; keep code minimal. | Verified: `Makefile` `lint`/`fmt` targets run exactly `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` (Makefile:38–42). |
+| `README.md` | Highlights: zero Node/SQLite, `ph hook <tool>`, `ph import`/`ph wrap`, BM25 + `ph embed-all` + `ph search --semantic`, MCP 5 tools, Sapiens toggle `ph sapiens on\|off`. | Verified: `Commands::Hook` (`src/main.rs:47`), `Commands::Import` (`src/main.rs:135`), `Commands::Wrap` (`src/main.rs:143`), `Commands::Mcp` (`src/main.rs:133`), `Commands::EmbedAll` (`src/main.rs:1486`), `Commands::Sapiens` (`src/main.rs:848`). |
+| `CHANGELOG.md` | v2.1.1 (2026-12-24) records the OpenCode plugin fix (`spawn("ph", ["log"])` → `spawn("ph", ["hook", "opencode"])`, commit `41689f9`/`58ca583` lineage) and real `ph setup <target>` hook installation. | Verified: `hooks/opencode/ph-plugin.ts:67` spawns `['hook', 'opencode']`; `src/setup.rs:267` `install_hooks`. **Drift found**: `docs/ARCHITECTURE.md:61` still describes the *old* broken `ph log` spawn as current — the doc is stale relative to code and CHANGELOG (see §5). |
+| `.flow.toml` | Flow-managed plan/progress workflow; verification commands per task. | Verified: file present; governs PLAN.md/PROGRESS.md automation for this run. |
+| `Makefile` | `build`/`install`/`test`/`lint`/`fmt`/`package`/`release-*` targets; version parsed from `Cargo.toml`. | Verified: Makefile:4–7 (VERSION from Cargo.toml), :38–42 (lint/fmt), `package` bundles `hooks/` + README + CHANGELOG into `dist/`. |
+| `Cargo.toml` | 7 direct crates: `clap`, `redb`, `reqwest` (rustls), `serde`/`serde_json`, `sha2`, `tokio`. | Verified: dependency list matches ADR-0001's pure-Rust constraint; no C/C++ build deps. |
+| `docs/ARCHITECTURE.md` | Table layout (`meta`, `interactions`, `capture_hashes`, `token_index`, `embeddings`, `memories`); config at `~/.ph/config.json` mode 0600; MCP 5 tools; ADR→symbol matrix "audit 2026-12-24". | Mostly verified against `src/db.rs:16–23` (table definitions match). **Two stale spots**: (a) line 61 OpenCode drift claim is outdated (fixed in code); (b) `token_index` value type documented as "JSON `Vec<u64>`" — actual definition is `TableDefinition<&str, &str>` (`src/db.rs:21`), i.e. one row per token, not a per-token JSON vector. |
+
+### 2.2 ADR-by-ADR alignment map
+
+**ADR-0001 — Pure-Rust single binary with redb (`docs/adr/0001-pure-rust-single-binary-redb.md`)**
+- Verified: `Cargo.toml` (7 pure-Rust crates, `rustls-tls` reqwest); `src/db.rs:350` `PhStore::open`, `src/db.rs:354` `open_with_config`; tables at `src/db.rs:16–23`; single binary entry `src/main.rs` (`fn main`).
+- **Classification: Aligned.**
+
+**ADR-0002 — Local-first capture with SHA-256 dedup and redaction**
+- Verified: `compute_capture_hash` (`src/db.rs:119`), `redact_secrets` (`src/db.rs:233`), store-boundary redaction in `record_interaction` (`src/db.rs:446`, redaction applied at `src/db.rs:455–456` before hashing), `HASHES_TABLE` lookup (`src/db.rs:20`, checked inside `record_interaction`), `PhConfig::redact_secrets` default `true` (`src/config.rs:40,83`), `resolve_db_path` (`src/config.rs:100`).
+- **Classification: Aligned** (enforcement details superseded by ADR-0007, which the ADR itself cross-references).
+
+**ADR-0003 — In-DB BM25 inverted index with optional embeddings and RRF hybrid search**
+- Verified: `tokenize` (`src/db.rs:293`), `cosine_similarity` (`src/db.rs:313`), `search_interactions`/`search_hybrid` (`src/db.rs:1002`), `store_embedding`/`has_embedding` (`src/db.rs:980,993`), `search_memories` token-overlap scorer (`src/db.rs:851`), `fetch_embedding` (`src/ai.rs:163`), `Commands::EmbedAll` (`src/main.rs:1486`), sensitive/personal memory filter (`src/context.rs:41`).
+- **Classification: Aligned.** (The ADR's own 2026-12-24 audit note already corrected the `embed`→`embed-all` and BM25-vs-token-overlap drift.)
+
+**ADR-0004 — MCP stdio server exposing five JSON-RPC tools**
+- Verified: `run_mcp_stdio` (`src/mcp.rs:8`), `handle_tool_call` (`src/mcp.rs:171`), tool schemas `search_history`/`get_interaction`/`get_project_context`/`search_memories`/`save_memory` (`src/mcp.rs:66,80,91,103,117`), dispatch arms (`src/mcp.rs:179–221`), `Commands::Mcp` (`src/main.rs:133,1340`).
+- **Classification: Aligned**, with the ADR's own audit caveat: `save_memory` hardcodes sensitivity `"normal"` and does **not** apply `redact_secrets` at the MCP boundary (contrast `ph memory add`), which is a partial gap against ADR-0007's "every source" mandate — tracked as a finding in §5, not an ADR-0004 violation per se.
+
+**ADR-0005 — Optional Sapiens remote (no separate ph HTTP server)**
+- Verified: `src/sapiens.rs` — `client()` (`:20`), `send_with_retry` (`:28`), `health_check` (`:55`), `redact_json_values` (`:70`), `send_json` (`:83`), `search_memories` (`:122`), `propose_memory` (`:162`), canonical facts CRUD (`:188,236,252`); pending fallback via `hub_sync_status`/`pending_memories_page` (`src/db.rs:937,941`) and `record_sync_failure` (`src/db.rs:1208`, used at `src/main.rs:395,718,837`); `Commands::Sapiens`/`Remote` (`src/main.rs:848,1244`).
+- **Classification: Aligned.** ADR's 2026-12-24 audit (scope env layering, `sapiens:off` reporting locations) matches code: `resolve_sapiens_scope` (`src/config.rs:169`), `print_version` emits `sapiens:off` (`src/config.rs:220–227`), `ph doctor` prints "sapiens: unconfigured (optional)" (`src/main.rs:1241`).
+
+**ADR-0006 — Hook/import/wrap capture adapters**
+- Verified: `run_hook` (`src/hook.rs:15`, stdin variant `:41`), `import_tool` (`src/importer.rs:264`), `wrap_tool` (`src/importer.rs:356`), `parse_jsonl_turns` (`src/importer.rs:122`), `Commands::Hook/Import/Wrap` (`src/main.rs:47,135,143,472,1352,1373`); native shell hooks `hooks/{claude,codex,gemini,agy}/ph-hook.sh` with `PH_DEBUG`-gated stderr diagnostics (e.g. `hooks/claude/ph-hook.sh:7,37`; `hooks/codex/ph-hook.sh:27–44`); OpenCode plugin now spawns `ph hook opencode` with surfaced errors (`hooks/opencode/ph-plugin.ts:67,84–105`); real installer `install_hooks` (`src/setup.rs:267`) with `--dry-run`/`--force` (`src/setup.rs:200,208,242–249`).
+- **Classification: Aligned** (post-2.1.1 fixes). Residual: `docs/ARCHITECTURE.md:61` still documents the pre-fix OpenCode breakage — doc drift, not code drift.
+
+**ADR-0007 — Mandatory redaction and secret handling**
+- Verified: `redact_secrets` (`src/db.rs:233`) with `SECRET_PREFIXES` (`src/db.rs:139`); mandatory store-boundary redaction via `open_with_redaction` + `redact_secrets_override: AtomicU8` (`src/db.rs:358,107–109,430,438`), applied in `record_interaction` (`src/db.rs:455–456`) and `add_memory` (`src/db.rs:768`); config precedence `redact_secrets` (`src/config.rs:40,83,107–109`); remote-payload defense in depth `redact_json_values` (`src/sapiens.rs:70`); idempotency test `open_with_config_governs_boundary_redaction` (`src/db.rs:1533`).
+- **Classification: Partially violated** — the store boundary and Sapiens payloads are covered, but the MCP `save_memory` path (`src/mcp.rs:221`) bypasses `redact_secrets` (hardcoded `"normal"` sensitivity, no redaction call), contradicting the "every source produces consistent, safe records" mandate. See §5.
+
+**ADR-0008 — Concurrency, durability and scale**
+- Verified: retry-bounded open (`OPEN_RETRY_BUDGET` referenced in `src/db.rs` open path, `src/db.rs:350–396`), paged reads `list_recent_page` (`src/db.rs:559`), `pending_memories_page` (`src/db.rs:941`), `search_memories_page` (`src/db.rs:865`), failure counters `record_dropped_capture`/`record_sync_failure`/`stats` (`src/db.rs:1204,1208,1212`) surfaced in `ph status` (`src/main.rs:1180–1191`) and `hook_failure` diagnostics (`src/main.rs:402–418,481,491`).
+- **Classification: Aligned**, with scale caveats (unbounded `usize::MAX` page in `ph memory sync` at `src/main.rs:822–823`; no explicit migration/versioning of the redb schema) — quantified in §5.
+
+**ADR-0010 — Credential precedence and URL safety**
+- Verified: `resolve_sapiens_url` (`src/config.rs:148`, env `PH_SAPIENS_URL` → config, gated on `sapiens_enabled`), `resolve_sapiens_token` (`src/config.rs:160`), `resolve_sapiens_scope` (`src/config.rs:169`, `PH_SAPIENS_SCOPE` → config → `"personal"`), `resolve_api_key` (`src/ai.rs:24`), config file 0600 handling (`src/config.rs:114–125`), bearer auth in `send_json` (`src/sapiens.rs:83`).
+- **Classification: Aligned.** (Note: the ADR's own audit confirms `SAPIENS_SCOPE` (unprefixed) is *not* read — only `PH_SAPIENS_SCOPE`.)
+
+**Missing ADR-0009**
+- `docs/adr/` contains `0001–0008` and `0010` only; there is **no `0009`** file and no ADR referencing a renumbering. This is an index gap: either 0009 was deleted without a tombstone or never created. Flagged as documentation debt (§5); no code impact found.
+
+### 2.3 Summary table
+
+| ADR | Topic | Classification |
+|---|---|---|
+| 0001 | Pure-Rust single binary + redb | Aligned |
+| 0002 | Local-first capture, dedup, redaction | Aligned (superseded in detail by 0007) |
+| 0003 | In-DB BM25 + embeddings + RRF | Aligned |
+| 0004 | MCP stdio, 5 tools | Aligned (with `save_memory` redaction gap noted) |
+| 0005 | Optional Sapiens remote | Aligned |
+| 0006 | Hook/import/wrap adapters | Aligned (stale `docs/ARCHITECTURE.md:61` claim) |
+| 0007 | Mandatory redaction | **Partially violated** (MCP `save_memory` path) |
+| 0008 | Concurrency/durability/scale | Aligned (scale caveats → §5) |
+| 0009 | — | **Missing** (no file, no tombstone) |
+| 0010 | Credential precedence & URL safety | Aligned |
