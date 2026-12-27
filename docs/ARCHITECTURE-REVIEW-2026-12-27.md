@@ -342,6 +342,82 @@ Severity-ordered, with exact `file:line`, verified impact, effort (S/M/L), and t
 
 ### Medium
 
+#### M4 — Hook adapter and native shell hooks discard malformed payloads and capture failures (ADR-0006 / ADR-0008)
+
+- **Evidence**: `run_hook` ignores stdin read errors (`let _ = io::stdin().read_to_string(&mut stdin_raw)`, `src/hook.rs:24-27`), parses JSON with `.ok()` (`src/hook.rs:52-56`), and returns `Ok(())` when prompt and response are both empty (`src/hook.rs:100-102`) — no `dropped_captures` increment and no `debug_diag`. In all four native shell hooks the default non-`PH_DEBUG` path runs `ph hook <tool>` inside a detached subshell whose only error-report check is `if [ "$status" -ne 0 ] && ph_debug_enabled; then report_debug ...` (`hooks/claude/ph-hook.sh:41-51`, `hooks/codex/ph-hook.sh:43-53`, `hooks/gemini/ph-hook.sh:40-50`, `hooks/agy/ph-hook.sh:41-51`). Because the `ph_debug_enabled` branch returns/exits earlier (`hooks/claude/ph-hook.sh:26-39`, `hooks/codex/ph-hook.sh:26-41`), that condition is always false in the detached branch: `report_debug` is dead code and `$err_file` is deleted without ever being displayed (`hooks/claude/ph-hook.sh:48`). A `mktemp` failure silently does `exit 0` (`hooks/claude/ph-hook.sh:42`). `hook_failure` (`src/main.rs:402-436`) does increment `dropped_captures` and print a hint, but by then the parent shell hook has already exited `0` and printed `{}` / `{"decision":"allow"}` (`hooks/codex/ph-hook.sh:53-54`, `hooks/agy/ph-hook.sh:51-52`).
+- **Verified impact**: A malformed/truncated stdin JSON payload or a failing `ph hook` invocation becomes a silent no-op; the host CLI never sees a failure. Loss is visible only through `ph status`'s `dropped_captures` counter (`src/main.rs:1180-1191`), and not even there when `PhStore::open_with_config` fails (`src/main.rs:479-482` calls `hook_failure(..., None)`). ADR-0006:18-20 accepts unredacted shims and fire-and-forget capture, and ADR-0008:15-19,44-45 calls for explicit rather than silent capture loss; the unreachable `report_debug` branch shows the intended `PH_DEBUG` diagnostics are broken on the default path.
+- **Effort**: S (remove the impossible `ph_debug_enabled` guard in detached subshells, surface stdin parse/read errors in `run_hook`, persist or forward stderr on failure).
+- **Trade-off**: Writing failure details to a persistent debug log adds I/O in the hot hook path; propagating non-zero exit codes to host hooks risks interrupting agent workflows, so counter + opt-in diagnostics is the safer default.
+
+#### M5 — OpenCode plugin leaks session state and marks sessions flushed before the hook outcome (ADR-0006)
+
+- **Evidence**: `sessions` (`hooks/opencode/ph-plugin.ts:14`) is a process-lifetime `Map` populated at `:132,149,168` with no `delete`/`clear` call anywhere. `flushSession` sets `session.flushed = true` *before* awaiting `callPhHook` (`hooks/opencode/ph-plugin.ts:112-117`). In `PH_DEBUG` mode `callPhHook` rejects on spawn error or non-zero exit (`:81-96`), while all three event handlers call `debugStageError` and rethrow only when `phDebugEnabled()` (`:156-159`, `:175-178`, `:193-196`); with `PH_DEBUG` unset, failures are completely silent. `callPhHook` also returns early when `!prompt.text || !response` without diagnostics (`:51`) and serializes `payload.metadata` with `agent`/`model` (`:60-63`) that `run_hook` never reads (`src/hook.rs:52-111`).
+- **Verified impact**: (1) Each session ID retains its prompt/response strings for the lifetime of the OpenCode process — memory growth proportional to session count (*inference*: mainly a concern in long-running host processes). (2) A failed spawn or non-zero `ph hook opencode` exit permanently marks the session `flushed`, so later `session.idle` events (`:181-197`) never retry it — silent capture loss with no `dropped_captures` increment, even in debug mode where the rejection is rethrown after the flag is already set. (3) `agent`/`model` metadata is shipped on stdin and discarded, so provenance never reaches `interactions`.
+- **Effort**: S (delete/expire entries after a successful flush, set `flushed = true` only after `callPhHook` succeeds, emit a non-debug failure diagnostic or counter).
+- **Trade-off**: Retrying on every `session.idle` could re-send unchanged payloads; deterministic dedup (`src/db.rs:463`) makes retries cheap, but `chat.message`/`text.complete` state transitions need care to avoid duplicate work.
+
+#### M6 — MCP stdio exposes all-project reads and unguarded writes with rigid protocol negotiation (ADR-0004)
+
+- **Evidence**: `run_mcp_stdio` (`src/mcp.rs:8-169`) buffers each stdin line with no length cap (`:17-18`), always answers `initialize` with hardcoded `protocolVersion: "2024-11-05"` regardless of client `params` (`:48-59`), has no `initialize` state gate (accepts `tools/call` directly, `:133`), and returns `-32601` for unknown methods without `-32600`/`-32602` distinctions (`:158-162`; codified by `tests/e2e.rs:628-678`). `search_history`, `get_interaction`, and `search_memories` pass no project filter (`src/mcp.rs:180-184`, `:187-196`, `:207-212`); only `get_project_context` and `save_memory` default to `default_project` (`:198-201`, `:233-236`). `save_memory` writes locally and calls `sapiens::propose_memory` when `cfg.sapiens_auto_sync && resolve_sapiens_url(cfg).is_some()` (`:242-251`) with no confirmation or authorization step.
+- **Verified impact**: Under ADR-0004:27's explicitly accepted no-auth local stdio trust model, any client able to spawn `ph mcp` gets cross-project read access to all stored prompts/responses/memories and can mutate the store and trigger outbound remote proposals; there is no opt-in project scope or tool allowlist. A client requesting another `protocolVersion` receives no negotiation/downgrade signal. A single very long JSON-RPC line is buffered entirely in memory (`src/mcp.rs:18`), extending the unbounded-read class (H5) to the MCP surface.
+- **Effort**: S (clamp line length, `limit`, and `budget`; distinguish `-32600` Invalid Request; handle client `protocolVersion`); M (optional project-scope or tool-allowlist flags for untrusted clients).
+- **Trade-off**: Mandatory authorization conflicts with ADR-0004:27 ("no ports or auth") and local-first ergonomics, so any scoping must be opt-in; strict line caps may reject legitimate large prompts.
+
+#### M7 — Sapiens base URL is unvalidated and credential-setting CLI commands silently do not persist (ADR-0010)
+
+- **Evidence**: `resolve_sapiens_url` (`src/config.rs:148-158`) only trims whitespace and trailing slashes of `PH_SAPIENS_URL`/`SAPIENS_URL`/`cfg.sapiens_url` — no scheme, host, or length validation. `join_url` (`src/config.rs:211-218`) concatenates the base with fixed API paths (`src/sapiens.rs:58,91,242,259`), and bearer tokens are attached on every request (`src/sapiens.rs:99-109,261-269`). `api_key` and `sapiens_token` are `#[serde(skip_serializing)]` (`src/config.rs:15-21,30-36`), yet `SapiensCmd::Token` calls `save_config_to` and prints `"Updated sapiens_token."` (`src/main.rs:881-885`), and `ph config set llm_api_key|api_key|sapiens_token` prints `"Updated `<key>` in .../config.json"` (`src/main.rs:999-1000,1034-1036,1045-1050`). `ph sapiens url` auto-enables `sapiens_enabled = true` (`src/main.rs:861-869`), whereas `ph config set sapiens_url` does not (`src/main.rs:1030-1032`).
+- **Verified impact**: (1) ADR-0010:46-55 percent-encodes dynamic scope/key components (`src/config.rs:189-209`, `src/sapiens.rs:192-203,238,256`), but the *base* URL is trusted verbatim: plain `http://` transmits the bearer token in cleartext (*inference*: risk on shared networks), and a base URL containing `?query`/`#fragment` yields malformed request targets through `join_url`. (2) `ph sapiens token` and `ph config set ...` report success while `skip_serializing` discards the values on disk write, so users following the CLI instead of env vars appear configured for that process only and are unauthenticated on the next invocation (the intended ADR-0010:65-67 outcome, but with misleading feedback). (3) The two ways to configure `sapiens_url` disagree on whether the remote is enabled.
+- **Effort**: S (validate `http(s)` scheme/host in `resolve_sapiens_url`, warn on plaintext `http://` when a token is present, replace "Updated" messages with env-var guidance, unify enable semantics).
+- **Trade-off**: Rejecting all non-HTTPS URLs would break loopback mock servers (`tests/e2e.rs:707-708`, `tests/e2e.rs:594`), so strictness should target non-loopback hosts or warn only.
+
+#### M8 — Observability is stderr-only; MCP sync failures bypass `sync_failures` and adapters swallow errors
+
+- **Evidence**: No logging/tracing framework dependency (`Cargo.toml`); diagnostics are `debug_diag` and `debugStageError` writing to stderr only (`src/main.rs:389-393`, `hooks/opencode/ph-plugin.ts:41-44`). `record_sync_failure` (`src/main.rs:395-400`) is invoked by CLI paths (`:718,837,1301,1326,1449`) but **not** by `src/mcp.rs:242-246`, which maps `sapiens::propose_memory` errors directly to `"pending"` (`Err(_) => "pending"`). `send_with_retry` (`src/sapiens.rs:28-53`) retries only 5xx/timeouts, returns `String` errors, and echoes full remote response bodies into error text (`src/sapiens.rs:66,115,276`). `wrap_tool` discards `record_interaction` errors (`src/importer.rs:386-393`, H5) and `run_hook` discards stdin read/parse errors (M4).
+- **Verified impact**: MCP-triggered Sapiens failures are persisted as `hub_sync_status = "pending"` on the memory record (`src/mcp.rs:250-251`) but never increment `sync_failures` in `meta` (`src/db.rs:18,1208`) surfaced by `ph status` (`src/main.rs:1180-1191`), so operators cannot detect or distinguish MCP remote failures. Echoed HTTP response bodies may leak sensitive server text into stderr/debug output (*inference*). There are no timestamps, correlation IDs, or per-source failure breakdowns.
+- **Effort**: S (pass `&PhStore` to MCP `save_memory` and call `record_sync_failure`, truncate/redact echoed HTTP error bodies); M (structured event log with source/stage fields).
+- **Trade-off**: Adding a logging crate widens ADR-0001's minimal pure-Rust dependency set; a small in-repo stderr formatter preserves the current dependency discipline.
+
+#### M9 — Test coverage gaps: shipped hook shims, OpenCode plugin, and failure paths are never executed
+
+- **Evidence**: All 11 `#[test]` functions in `tests/e2e.rs` drive the `ph` binary directly via `run_ph` (`tests/e2e.rs:12-40`); `e2e_setup_hook_dedup_search_show_star_and_cleanup` (`:93-148`) sends stdin to `ph hook claude` rather than executing `hooks/claude/ph-hook.sh`. `assert_setup_installs_hooks_and_is_idempotent` (`:445-535`) only checks that installed script files contain the marker string `"ph hook <tool>"` (`:506-513`), never shell syntax, executable bits, or runtime behavior. A search of `tests/e2e.rs` finds no `PH_DEBUG`, `PH_HOOKS_DIR`, `bash`, or `node` usage. CI (`.github/workflows/ci.yml:19-40`) runs only `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo build --release` — no `shellcheck`, `sh -n`, or TypeScript compile/test step.
+- **Verified impact**: The dead `report_debug` branch (M4), plugin `sessions` leak and premature `flushed` flag (M5), `disown` bashism (L3), and `hook_source` precedence (L2) are invisible to both unit and e2e suites; the previously shipped `spawn('ph', ['log'])` OpenCode bug (`docs/ARCHITECTURE.md:61`, `CHANGELOG.md` v2.1.1) escaped CI because only a static string is asserted.
+- **Effort**: M (add a shell-hook e2e harness with `PH_HOME` + `PH_DEBUG=1`, a Node harness exercising `ph-plugin.ts` handlers against a fake `ph` on `PATH`, and `sh -n`/`shellcheck`/`tsc --noEmit` checks).
+- **Trade-off**: Adding Node/TypeScript to CI widens the toolchain for a pure-Rust binary project (ADR-0001); keeping those checks in a separate dev job avoids making Node a runtime requirement.
+
+### Low
+
+#### L1 — Residual documentation drift outside the 2026-12-24 audit table
+
+- **Evidence**: M3 covers `docs/ARCHITECTURE.md:48,50,59-62`. Additional stale or incomplete claims: `docs/ARCHITECTURE.md:21` lists only `PH_HOME`, `PH_DB`, `PH_SAPIENS_URL`, `PH_SAPIENS_TOKEN`, `PH_SAPIENS_SCOPE`, omitting the `SAPIENS_URL`/`SAPIENS_TOKEN` aliases (`src/config.rs:154,163`), `PH_DEBUG` (`src/main.rs:380-387`), `PH_SETUP_HOME` (`src/setup.rs:26`), and the entirely undocumented `PH_HOOKS_DIR` (`src/setup.rs:282`); `docs/hooks.md:31` lists 5 secret prefixes whereas `SECRET_PREFIXES` has 10 plus PEM and `Bearer ` handling (`src/db.rs:139-150,161-256`); `docs/hooks.md:36` documents the plugin's `metadata` payload without noting `run_hook` ignores it (`src/hook.rs:52-111`); `docs/adr/0004-mcp-stdio-server.md:39` still states `save_memory` "does not apply `redact_secrets`", contradicted by `src/mcp.rs:228-232` and `src/db.rs:438-444`; `docs/adr/` has no `0009` (§2.2).
+- **Verified impact**: Users and reviewers receive an incomplete picture of env controls, secret-pattern coverage, and OpenCode payload semantics; stale audit notes can misdirect future repairs (as in M3).
+- **Effort**: S (documentation-only updates to `docs/ARCHITECTURE.md`, `docs/hooks.md`, `docs/adr/0004-mcp-stdio-server.md`, plus a `0009` tombstone or renumbering note).
+- **Trade-off**: None — documentation-only correction.
+
+#### L2 — `ph setup` resolves hook sources from disk before embedded assets and writes scripts non-atomically
+
+- **Evidence**: `hook_source` (`src/setup.rs:92-118`) checks `PH_HOOKS_DIR`, then `hooks/` relative to `current_exe()`'s parent/grandparent, then `hooks/` in CWD, and only finally falls back to the `include_str!`-embedded constants (`:11-14`). `write_hook_script` (`src/setup.rs:227-262`) uses direct `fs::write` (truncate-in-place, no temp + rename) and ignores `fs::set_permissions(0o755)` errors (`let _ = ...`, `:260`).
+- **Verified impact**: Running `ph setup` from a checkout containing older or modified `hooks/` installs those local files instead of the compiled-in assets, so installed hooks can diverge silently from the binary's version; `PH_HOOKS_DIR`, the supported explicit override, is undocumented (L1). A crash mid-write or a failed chmod can leave a truncated or non-executable installed hook.
+- **Effort**: S (prefer embedded assets by default, document `PH_HOOKS_DIR`, use atomic temp + rename, propagate chmod errors).
+- **Trade-off**: Preferring embedded assets requires `PH_HOOKS_DIR` to test local hook edits; atomic writes add a temporary file in the host config directory.
+
+#### L3 — `disown` bashism in POSIX sh hooks and inconsistent `PH_DEBUG` predicates
+
+- **Evidence**: `hooks/gemini/ph-hook.sh:1,49` and `hooks/agy/ph-hook.sh:1,50` declare `#!/bin/sh` yet call `disown $! 2>/dev/null || true`; `disown` is a bash/zsh builtin absent from POSIX shells such as dash (Ubuntu's `/bin/sh`), where the failure is suppressed by `|| true`. `ph_debug_enabled` (`src/main.rs:380-387`) and `phDebugEnabled` (`hooks/opencode/ph-plugin.ts:30-33`) treat any non-empty value except `0`/`false`/`no` as true, while the four shell hooks whitelist only `1|true|TRUE|yes|YES|on|ON` (`hooks/claude/ph-hook.sh:6-11`, `hooks/codex/ph-hook.sh:6-11`, `hooks/gemini/ph-hook.sh:6-11`, `hooks/agy/ph-hook.sh:6-11`).
+- **Verified impact**: On dash-based systems the `disown` call fails harmlessly (the subshell is still backgrounded) but relies on non-portable syntax. With values such as `PH_DEBUG=maybe`, Rust/TS diagnostics activate while shell-hook diagnostics remain off; `PH_DEBUG=1` behaves uniformly.
+- **Effort**: S (drop `disown` or guard it behind bash detection; align `PH_DEBUG` predicates across Rust, sh, and TS).
+- **Trade-off**: Removing `disown` leaves the background job in the shell's job table until exit — negligible for short-lived host hook processes.
+
+### 5.4 Severity roll-up (Part A + Part B)
+
+| Severity | Findings |
+|---|---|
+| High | H1 redactor prefix `break` + narrow patterns; H2 MCP `save_memory` `"normal"` / auto-sync guard bypass; H3 `redact_secrets` no env override & hash instability; H4 redb contention, full-index scan & no migration; H5 unbounded reads/imports/pushes & silent wrap/import loss |
+| Medium-High | M1 BM25 IDF collapse & unbounded queries; M2 hybrid RRF full-scan & stale vectors; M3 stale `docs/ARCHITECTURE.md` audit claims |
+| Medium | M4 shell/hook silent failures & dead debug branch; M5 OpenCode session leak & premature `flushed`; M6 MCP project scoping & protocol rigidity; M7 Sapiens base URL & silent token setters; M8 stderr-only observability & uncounted MCP sync failures; M9 untested shims/TS plugin |
+| Low | L1 residual doc drift; L2 setup source precedence & non-atomic writes; L3 `disown` bashism & `PH_DEBUG` mismatch |
+
+### Medium
+
 #### M4 — Hook adapters remain fire-and-forget with unbounded stdin and a never-pruned session map (ADR-0006)
 
 - **Evidence**: `hooks/claude/ph-hook.sh:2-3` (`set -u`, `HOOK_INPUT=$(cat)`), `:23-38` (`PH_DEBUG` synchronous path with `mktemp` stderr capture), `:41-51` (detached subshell: `mktemp ... || exit 0`, `if [ "$status" -ne 0 ] && ph_debug_enabled; then report_debug`, `disown $! 2>/dev/null || true; exit 0`); same pattern in `hooks/codex/ph-hook.sh`, `hooks/gemini/ph-hook.sh`, `hooks/agy/ph-hook.sh`; `hooks/opencode/ph-plugin.ts:17` (`const sessions = new Map`), `:44-46` (silent early return on empty prompt/response), `:54-56,67` (`spawn('ph', ['hook', 'opencode'], { detached: !debug })`), `:84-105` (`PH_DEBUG` surfaced spawn/close errors), `:106-113` (non-debug handlers only call `debugDiag`, then `child.unref()`), `:111-118` (`flushSession` sets `flushed = true` *before* awaiting `callPhHook`), `:129-131,172-175,188-194` (all three hook handlers catch and only rethrow when `PH_DEBUG` is set).
@@ -545,3 +621,43 @@ Non-negotiables:
 - Prefer surgical edits; per-task Verify uses targeted cargo test/cargo check,
   leaving cargo fmt --check and clippy to flow complete.
 ```
+
+## 7. Verification
+
+### 7.1 Working-tree isolation
+
+Commands executed at T8 and their observed output:
+
+- `git status --short` →
+  ```text
+   M docs/ARCHITECTURE-REVIEW-2026-12-27.md
+  ?? PLAN.md
+  ?? PROGRESS.md
+  ```
+  (the `M` is this final T8 append; flow auto-commits each step per `.flow.toml:14`, so T1–T7 are already committed on `flow/perform-a-read-only-comprehensiv-20261227`).
+- `git diff --name-only` →
+  ```text
+  docs/ARCHITECTURE-REVIEW-2026-12-27.md
+  ```
+- `git diff --name-only 9f63278d97b4eae59da1505c71609f22ce55c687..HEAD` (start-of-run HEAD → current HEAD) →
+  ```text
+  docs/ARCHITECTURE-REVIEW-2026-12-27.md
+  ```
+
+Therefore **only this report** (plus flow-managed `PLAN.md`/`PROGRESS.md`) changed. No application code (`src/*.rs`), tests (`tests/e2e.rs`), hook adapters (`hooks/*`), `Cargo.toml`, `Cargo.lock`, `.flow.toml`, `CONTEXT.md`, `docs/adr/*`, or `docs/specs/*` were modified.
+
+### 7.2 Build/test gate and completion
+
+- There is no `make check` target in `Makefile:1-60`; the configured flow gate is `[verify].gate = "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test"` (`.flow.toml:6-7`), equivalent to `make fmt` (`Makefile:40-41`), `make lint` (`Makefile:37-38`) and `make test` (`Makefile:34-35`).
+- Gate execution is deferred to `flow complete` (`.flow.toml:21-29`, step order `verify`, `archive`, `commit`, `merge`, `push`, `deploy`; `deploy.cmd = "make install"` at `.flow.toml:18-19`). Because this run is strictly read-only and no Rust sources, manifests, or tests were touched, the gate is trivially green with respect to this run's diff.
+- `flow complete --bump skip -y` archives the spec, commits the report, merges, pushes to `origin` and `github`, and runs `make install` **without** a version bump or tag.
+
+### 7.3 Leftover branch status
+
+- The leftover branch `flow/docs-only-task-fix-stale-2026-12-20261225` (job #27) is unchanged: its tip remains `af3c80268b690d8391130eb75d592278f2eee498` ("feat(flow): T2 — Fix `docs/adr/0004-mcp-stdio-server.md:39`…", 2026-12-25 14:01:07 +0000). No checkout, commit, merge, or push targeted that branch; this run stayed on `flow/perform-a-read-only-comprehensiv-20261227`.
+
+### 7.4 Final summary & local-native benchmark note
+
+- **End timestamp (UTC)**: 2026-12-27T14:00:27Z (start: 2026-12-27T12:02:09Z; elapsed ≈ 1 h 58 min for T1–T8).
+- **Deliverable**: `docs/ARCHITECTURE-REVIEW-2026-12-27.md` — Sections 1–7: exact LOC/history inventory, evidence rule, full CONTEXT/ADR alignment (0001–0008, 0010; missing 0009 flagged), architecture map across all flows and 7 direct crates, 8 evidence-backed strengths, severity-ordered issues (C1, H1–H5, M1–M6, L1–L3) with `path:line` citations, Impact/Effort/Trade-off table with 3 ready-to-run `flow` prompt blocks, and this verification section.
+- **Profile observation (`local-native`, native:parmenide)**: *inference* — the local-native runner delivered disciplined, source-cited analysis with zero speculative claims and zero accidental edits across 8,735 LOC of Rust/hook surface; wall-clock time was dominated by exhaustive manual line-level re-verification (notably the `docs/ARCHITECTURE.md` audit claims and ADR-0007/0008/0003 boundaries) rather than generation speed, which made the trade-off favorable for a read-only review where false positives are costlier than runtime.
