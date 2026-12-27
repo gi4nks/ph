@@ -1,4 +1,4 @@
-use crate::config::{resolve_sapiens_url, PhConfig};
+use crate::config::{resolve_redact_secrets, resolve_sapiens_url, PhConfig};
 use crate::context::build_project_context;
 use crate::db::{redact_secrets, PhStore};
 use crate::sapiens;
@@ -226,7 +226,7 @@ async fn handle_tool_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Missing `content`".to_string())?;
-            let content = if cfg.redact_secrets {
+            let content = if resolve_redact_secrets(cfg) {
                 redact_secrets(content)
             } else {
                 content.to_string()

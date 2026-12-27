@@ -166,6 +166,31 @@ pub fn resolve_sapiens_token(cfg: &PhConfig) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Deterministic precedence for the redaction toggle:
+/// `PH_REDACT_SECRETS` env var > `PhConfig::redact_secrets` (default `true`).
+/// Recognized values (trimmed, case-insensitive): `1`/`true`/`yes`/`on`
+/// enable redaction, `0`/`false`/`no`/`off` disable it; empty or
+/// unrecognized values fall back to the config value.
+pub fn resolve_redact_secrets(cfg: &PhConfig) -> bool {
+    resolve_redact_secrets_with_env(cfg, std::env::var("PH_REDACT_SECRETS").ok())
+}
+
+/// Env-injected variant of [`resolve_redact_secrets`] for deterministic tests.
+pub fn resolve_redact_secrets_with_env(cfg: &PhConfig, env_val: Option<String>) -> bool {
+    match env_val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => parse_redact_override(v).unwrap_or(cfg.redact_secrets),
+        None => cfg.redact_secrets,
+    }
+}
+
+fn parse_redact_override(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn resolve_sapiens_scope(cfg: &PhConfig) -> String {
     std::env::var("PH_SAPIENS_SCOPE")
         .ok()
@@ -349,6 +374,31 @@ mod tests {
             "identity.full_name"
         );
         assert_eq!(percent_encode_query_component("café"), "caf%C3%A9");
+    }
+
+    #[test]
+    fn ph_redact_secrets_env_override_has_deterministic_precedence() {
+        let mut cfg = PhConfig::default();
+        // No env value: config decides (default on).
+        assert!(resolve_redact_secrets_with_env(&cfg, None));
+        cfg.redact_secrets = false;
+        assert!(!resolve_redact_secrets_with_env(&cfg, None));
+
+        // Env value wins over config in both directions.
+        assert!(resolve_redact_secrets_with_env(&cfg, Some("true".into())));
+        assert!(resolve_redact_secrets_with_env(&cfg, Some("1".into())));
+        assert!(resolve_redact_secrets_with_env(&cfg, Some(" ON ".into())));
+        cfg.redact_secrets = true;
+        assert!(!resolve_redact_secrets_with_env(&cfg, Some("false".into())));
+        assert!(!resolve_redact_secrets_with_env(&cfg, Some("0".into())));
+        assert!(!resolve_redact_secrets_with_env(&cfg, Some("Off".into())));
+
+        // Empty or unrecognized env values fall back to the config value.
+        assert!(resolve_redact_secrets_with_env(&cfg, Some("".into())));
+        assert!(resolve_redact_secrets_with_env(&cfg, Some("  ".into())));
+        assert!(resolve_redact_secrets_with_env(&cfg, Some("maybe".into())));
+        cfg.redact_secrets = false;
+        assert!(!resolve_redact_secrets_with_env(&cfg, Some("maybe".into())));
     }
 
     #[test]

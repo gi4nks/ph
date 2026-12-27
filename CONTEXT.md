@@ -24,13 +24,14 @@
 - `search_hybrid` / `search_interactions` / `search_memories` — reuse for any recall feature; do not re-implement ranking. For paged callers use `Page<T>` APIs (`list_recent_page`, `list_memories_page`, `search_memories_page`, `pending_memories_page`, `list_sessions_page`) and surface `truncated` explicitly.
 - `build_project_context` — reuse for context assembly (CLI `ph context` and MCP `get_project_context`).
 - `resolve_sapiens_url/token/scope` (config) — single source of truth: url requires `sapiens_enabled`, then `PH_SAPIENS_URL` > `SAPIENS_URL` > config; token `PH_SAPIENS_TOKEN` > `SAPIENS_TOKEN` > config; scope `PH_SAPIENS_SCOPE` > config > `"personal"`.
+- `resolve_redact_secrets` (config) — redaction toggle precedence: `PH_REDACT_SECRETS` (`1/true/yes/on` vs `0/false/no/off`; unrecognized falls back) > `PhConfig::redact_secrets`; applied by `PhStore::open_with_config` and all adapters. Toggling changes `compute_capture_hash` identity; persisted rows are never re-redacted.
 - `parse_jsonl_turns` / `default_tool_paths` — reuse for any new transcript importer.
 
 ## Domain Invariants
 1. Pure Rust only: no C-linked crates, no external database servers; ship one self-contained binary (ADR-0001).
 2. Local-first: all core capture/recall works offline; network access is optional and never blocks capture (ADR-0002).
 3. Dedup by SHA-256 `capture_hash`; identical content is stored exactly once (ADR-0002).
-4. Config-gated (`PhConfig::redact_secrets`, default on) in-process redaction at the `PhStore` boundary (`record_interaction` before `compute_capture_hash`, `add_memory` before persistence) plus recursive redaction of outgoing Sapiens JSON bodies; hook shims forward raw payloads and pattern-based redaction is best-effort, not end-to-end (ADR-0006, ADR-0007).
+4. Config-gated (`PhConfig::redact_secrets`, default on; `PH_REDACT_SECRETS` env override wins, resolved by `config::resolve_redact_secrets`) in-process redaction at the `PhStore` boundary (`record_interaction` before `compute_capture_hash`, `add_memory` before persistence) plus recursive redaction of outgoing Sapiens JSON bodies; hook shims forward raw payloads and pattern-based redaction is best-effort, not end-to-end (ADR-0006, ADR-0007). Toggling the flag changes `compute_capture_hash` identity and never re-redacts already persisted rows.
 5. Sapiens sync failures mark records `pending` (`hub_sync_status` / `synced_to_sapiens`) — never drop data (ADR-0005).
 6. MCP exposes exactly five tools (BM25-only `search_history`, formatted-text `get_project_context`, `save_memory` with hardcoded `"normal"` sensitivity); tool failures return `isError: true`, not protocol errors (ADR-0004).
 7. Credentials resolve env-first (`PH_API_KEY` > `OPENAI_API_KEY` > config; `PH_SAPIENS_URL`/`TOKEN`/`SCOPE`), are never serialized to `config.json` (legacy values load with a warning), and Sapiens URL components are percent-encoded (ADR-0005, ADR-0010).

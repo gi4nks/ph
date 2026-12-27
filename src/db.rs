@@ -352,7 +352,7 @@ impl PhStore {
     }
 
     pub fn open_with_config(path: &Path, cfg: &PhConfig) -> Result<Self, String> {
-        Self::open_with_redaction(path, cfg.redact_secrets)
+        Self::open_with_redaction(path, crate::config::resolve_redact_secrets(cfg))
     }
 
     fn open_with_redaction(path: &Path, redact_secrets: bool) -> Result<Self, String> {
