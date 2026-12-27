@@ -130,4 +130,74 @@ Inputs (all read-only): `CONTEXT.md`, `AGENTS.md`, `README.md`, `CHANGELOG.md`, 
 | 0007 | Mandatory redaction | **Partially violated** (MCP `save_memory` path) |
 | 0008 | Concurrency/durability/scale | Aligned (scale caveats → §5) |
 | 0009 | — | **Missing** (no file, no tombstone) |
-| 0010 | Credential precedence & URL safety | Aligned |
+| 0010 | Credential precedence & URL safety | Aligned |## 3. Architecture Map
+
+### 3.1 CLI entry point and command groups
+
+The binary is a single `clap`-derived CLI. `Cli` is defined at `src/main.rs:23` (`#[derive(Parser)]`, `name = "ph"`), and the subcommand enum `Commands` at `src/main.rs:29` with an `external_subcommand` fallback `External(Vec<String>)` at `src/main.rs:209` that wraps unknown commands as AI CLI invocations. `main()` at `src/main.rs:438` loads config from `ph_home_dir()` (`src/config.rs:88`), resolves the current project from CWD (`src/main.rs:443`), prints a quick-start guide when no subcommand is given (`src/main.rs:447–449`, `print_guide` at `src/main.rs:311`), then dispatches via a `match` over `Commands`.
+
+Verified command groups (dispatch arms in `src/main.rs`):
+
+| Group | Commands (dispatch line) |
+|---|---|
+| Info/setup | `Version` (`:451`), `Setup` (`:452`), `Status` (`:1142`), `Doctor` (`:1219`), `Config` (`:973`) |
+| Capture | `Hook` (`:472`), `Wrap` (`:1373`), `Import` (`:1352`), `External` passthrough (`:1654`) |
+| Query | `Search` (`:494`), `Show` (`:548`), `Last` (`:583`), `Sessions` (`:1522`), `Timeline` (`:1561`), `Context` (`:650`), `Export` (`:1591`) |
+| Curation | `Star` (`:616`), `Cleanup` (`:635`), `Vacuum` (`:1639`) |
+| Memory/remote | `Memory` (`:685`, subcommands `Add/List/Search/Forget/Restore/Show/Retry/Undo/Sync` at `src/main.rs:174–238`), `Sapiens` (`:848`), `Remote` (`:1244`) |
+| AI | `Mcp` (`:1340`), `Models` (`:1387`), `Analyze` (`:1402`), `EmbedAll` (`:1486`) |
+
+Async work runs on an ad-hoc `tokio::runtime::Runtime` created per command (e.g. `src/main.rs:515`, `:663`); `run_mcp_stdio` is `async` (`src/mcp.rs:8`).
+
+### 3.2 Module responsibilities
+
+Public modules are declared in `src/lib.rs:1–9` (9 modules; `main.rs` is the binary-only entry).
+
+| Module | Responsibility (verified entry points) |
+|---|---|
+| `src/db.rs` | redb persistence: `PhStore::open*` with lock-contention retry, redaction (`redact_secrets`), dedup via SHA-256 capture hashes, BM25 token index, hybrid search, memories, embeddings, counters |
+| `src/config.rs` | `~/.ph/config.json` load/save, `ph_home_dir` (`:88`), `resolve_db_path` (`:100`), endpoint/model resolution (`:139`), Sapiens URL/token/scope resolution (`:148`, `:160`, `:169`) |
+| `src/hook.rs` | Hook adapter: reads stdin payload (`src/hook.rs:24–26`), applies redaction (`:113–119`), records interaction (`:124`), `project_name_from_cwd` |
+| `src/mcp.rs` | MCP stdio JSON-RPC server with 5 tools: `search_history`, `get_interaction`, `get_project_context`, `search_memories`, `save_memory` (`src/mcp.rs:66–117`) |
+| `src/importer.rs` | Import existing CLI histories (`parse_jsonl_turns` `:122`, `import_tool` `:264`) and `wrap_tool` (`:356`) |
+| `src/sapiens.rs` | Optional remote memory service client: `health_check` (`:55`), `search_memories` (`:122`), `propose_memory` (`:162`), canonical facts (`:188–252`) |
+| `src/context.rs` | `build_project_context` (`:26`) — local memories + optional Sapiens + recent interactions within a token budget |
+| `src/ai.rs` | LLM endpoint helpers: `resolve_api_key` (`:24`), `list_models` (`:40`), `analyze_interaction` (`:106`), `fetch_embedding` (`:163`) |
+| `src/setup.rs` | Setup wizard `run_setup` (`:382`), hook installation `install_hooks` (`:267`), `print_hook_setup` (`:517`) |
+
+### 3.3 End-to-end flows
+
+1. **Capture/hook** → `ph hook <tool>` (or shell hooks in `hooks/{claude,codex,gemini,agy}/ph-hook.sh`, `hooks/opencode/ph-plugin.ts`) → `run_hook` reads stdin (`src/hook.rs:24–26`) → **redaction** via `redact_secrets` gated on config/override (`src/hook.rs:51`, `:113–119`; core at `src/db.rs`) → **dedup/hash** via SHA-256 capture hashes in `capture_hashes` table (`src/db.rs:20`, written in `record_interaction` at `src/db.rs:446`) → **redb persistence** (single write transaction per capture).
+2. **Search** → `ph search` (`src/main.rs:494`) → `PhStore::search_interactions` (`src/db.rs:590`) using the `token_index` BM25 inverted index (`src/db.rs:21`, tokenizer `src/db.rs:293`); `--semantic` optionally fuses embeddings from `embeddings` table via `search_hybrid` (`src/db.rs:1002`) with RRF fusion (inference: RRF is applied inside `search_hybrid`; verified table usage at `src/db.rs:984–1019`).
+3. **MCP stdio** → `ph mcp` (`src/main.rs:1340`) → `run_mcp_stdio` (`src/mcp.rs:8`) serves `initialize`/`tools/list` (`src/mcp.rs:53–64`) and `tools/call` (`src/mcp.rs:133`) over stdin/stdout JSON-RPC, exposing the 5 tools above.
+4. **Sapiens import/export** → `ph remote push` (`src/main.rs:1244`) pushes starred interactions and pending memories (`pending_memories` `src/db.rs:937`) via `sapiens::propose_memory` (`src/sapiens.rs:162`); `ph context` (`src/main.rs:650`) merges local store with `sapiens::search_memories` (`src/sapiens.rs:122`) through `build_project_context` (`src/context.rs:26`). Import path: `ph import <tool>` → `importer::import_tool` (`src/importer.rs:264`) → same redaction/persistence pipeline.
+
+### 3.4 Dependency inventory
+
+Direct dependencies from `Cargo.toml:7–15` (8 crates, zero C/C++ deps, no OpenSSL/CGO — TLS via rustls):
+
+| Crate | Version | Role |
+|---|---|---|
+| `clap` | 4 (derive) | CLI parsing (`src/main.rs:3`) |
+| `owo-colors` | 4 | Terminal styling (`src/main.rs:12`) |
+| `redb` | 2 | Embedded key-value store (`src/db.rs:2`) |
+| `reqwest` | 0.12 (`rustls-tls`, `json`; default-features off) | HTTP client for Sapiens/LLM (`src/sapiens.rs`, `src/ai.rs`) |
+| `serde` | 1 (derive) | Config/record serialization |
+| `serde_json` | 1 | JSON-RPC (MCP) and API payloads |
+| `sha2` | 0.10 | SHA-256 dedup hashes (`src/db.rs:4`) |
+| `tokio` | 1 (rt-multi-thread, macros) | Async runtime for MCP/Sapiens/AI |
+
+Dev-dependency: `tempfile` 3 (`Cargo.toml:17–18`).
+
+### 3.5 Persistence model
+
+- **Path resolution**: `ph_home_dir()` (`src/config.rs:88`) → `~/.ph`; `resolve_db_path` (`src/config.rs:100`) honors `cfg.db_path` override else defaults to `home.join("ph.redb")` (`src/config.rs:111`), i.e. `~/.ph/ph.redb`.
+- **Tables** (all opened/created in `PhStore::open_with_redaction`, `src/db.rs:384–391`): `meta` (`&str → u64`, `src/db.rs:16`), `interactions` (`u64 → &str`, `:19`), `capture_hashes` (`&str → u64`, `:20`), `token_index` (`&str → &str`, `:21`), `memories` (`u64 → &str`, `:22`), `embeddings` (`u64 → &str`, `:23`).
+- **Concurrency**: redb's single-writer file lock is handled by bounded exponential backoff with jitter — budget 5 s, base 10 ms, max 250 ms (`src/db.rs:13–15`, retry loop in `open_with_redaction`); contention is detected via `is_open_lock_contention` and retried, other errors fail fast.
+- **Durability/observability**: meta counters `dropped_captures` (`src/db.rs:17`, `record_dropped_capture` `:1204`) and `sync_failures` (`:18`, `record_sync_failure` `:1208`) track capture/sync failures; `ph vacuum` compacts the file (`src/main.rs:1639`).
+
+### 3.6 Build, test, CI, and deploy
+
+- **Makefile** targets: `build`, `dev`, `test` (`cargo test`), `lint` (`cargo clippy --all-targets -- -D warnings`), `fmt` (`cargo fmt --check`), `install` (`cargo install --path . --force`), `package` (tarball + sha256 into `dist/`), `release-{patch,minor,major,auto}` (lint+test then `scripts/bump-version.py`, commit & tag) — `Makefile:31–71`.
+- **CI** (`.github/workflows/ci.yml`): on push/PR to `main`, matrix `ubuntu-latest` + `macos-latest`; steps: checkout → stable toolchain (clippy, rustfmt) → `Swatinem/rust-cache@v2` → `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` → `cargo test` → `cargo build --release`.
+- **Release** (`.github/workflows/release.yml`): on `v*` tags or manual dispatch; builds `linux-x86_64` (ubuntu) and `macos-universal` (macos-15-intel, targets `aarch64-apple-darwin x86_64-apple-darwin`), packages `ph` + README/CHANGELOG + `hooks/` into `dist/*.tar.gz` with `.sha256`, uploads artifacts, then `softprops/action-gh-release@v2` publishes the GitHub Release with generated notes. Non-ubuntu legs are `continue-on-error` (release.yml:11).
