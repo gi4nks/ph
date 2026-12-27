@@ -2,7 +2,7 @@
 
 ## Run Metadata
 
-- **Start timestamp (UTC)**: 2026-12-27T12:02:09Z
+- **Start timestamp (UTC)**: 2026-12-27T14:43:15Z
 - **Profile**: `local-native` (native:parmenide runner)
 - **Bump**: `--bump skip` (no version bump/tag)
 - **Repository**: `/srv/data/Projects/github/gi4nks/ph`, branch `flow/perform-a-read-only-comprehensiv-20261227`
@@ -54,14 +54,16 @@ Hook adapters (`wc -l hooks/*/* hooks/opencode/ph-plugin.ts`):
 
 ### 1.3 Git-history inventory
 
-- `git log --oneline | wc -l` → **121 commits** on the current branch history.
+- `git log --oneline | wc -l` → **132 commits** on the current branch history.
 - Local branches: `feat/oss-hardening-schema-v6`, `flow/docs-only-task-fix-stale-2026-12-20261225` (leftover from job #27 — explicitly not modified), `flow/perform-a-read-only-comprehensiv-20261227` (this run), `github-main`, `github-pr/ph-2026-10-09`, `github-sync/ph-2026-10-09`, `main`, `ph-memory-workflow-consolidation-2026-11-06`.
 - Remotes: `origin` (main) and `github` (main + feat/oss-hardening-schema-v6, github-pr/ph-2026-10-09, github-sync/ph-2026-10-09, ph-memory-workflow-consolidation-2026-11-06).
-- HEAD at run start: `9f63278d97b4eae59da1505c71609f22ce55c687` ("Merge branch 'main' into github-main").
+- HEAD at run start: `70f2db4c87c331657f5e55764e9d9f756bfc2d9f` ("feat(flow): T2 — Read all context/config docs and every ADR…").
 
 ### 1.4 Scope of analysis
 
-Inputs (all read-only): `CONTEXT.md`, `AGENTS.md`, `README.md`, `CHANGELOG.md`, `.flow.toml`, `Makefile`, `Cargo.toml`, `docs/ARCHITECTURE.md`, all ADRs in `docs/adr/` (`0001`–`0008`, `0010`; **note: ADR `0009` is missing from the index**), `docs/hooks.md`, `docs/ph-manual.md`, all of `src/`, `hooks/`, `tests/`, and git history. Subsequent sections map each ADR to verified code, produce the architecture map, and list severity-ordered findings with exact `file:line` citations.## 2. Context & ADR Alignment Status
+Inputs (all read-only): `CONTEXT.md`, `AGENTS.md`, `README.md`, `CHANGELOG.md`, `.flow.toml`, `Makefile`, `Cargo.toml`, `docs/ARCHITECTURE.md`, all ADRs in `docs/adr/` (`0001`–`0008`, `0010`; **note: ADR `0009` is missing from the index**), `docs/hooks.md`, `docs/ph-manual.md`, all of `src/`, `hooks/`, `tests/`, and git history. Subsequent sections map each ADR to verified code, produce the architecture map, and list severity-ordered findings with exact `file:line` citations.
+
+## 2. Context & ADR Alignment Status
 
 ### 2.1 Context documents — claims vs. verified reality
 
@@ -130,7 +132,9 @@ Inputs (all read-only): `CONTEXT.md`, `AGENTS.md`, `README.md`, `CHANGELOG.md`, 
 | 0007 | Mandatory redaction | **Partially violated** (MCP `save_memory` path) |
 | 0008 | Concurrency/durability/scale | Aligned (scale caveats → §5) |
 | 0009 | — | **Missing** (no file, no tombstone) |
-| 0010 | Credential precedence & URL safety | Aligned |## 3. Architecture Map
+| 0010 | Credential precedence & URL safety | Aligned |
+
+## 3. Architecture Map
 
 ### 3.1 CLI entry point and command groups
 
@@ -200,7 +204,9 @@ Dev-dependency: `tempfile` 3 (`Cargo.toml:17–18`).
 
 - **Makefile** targets: `build`, `dev`, `test` (`cargo test`), `lint` (`cargo clippy --all-targets -- -D warnings`), `fmt` (`cargo fmt --check`), `install` (`cargo install --path . --force`), `package` (tarball + sha256 into `dist/`), `release-{patch,minor,major,auto}` (lint+test then `scripts/bump-version.py`, commit & tag) — `Makefile:31–71`.
 - **CI** (`.github/workflows/ci.yml`): on push/PR to `main`, matrix `ubuntu-latest` + `macos-latest`; steps: checkout → stable toolchain (clippy, rustfmt) → `Swatinem/rust-cache@v2` → `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` → `cargo test` → `cargo build --release`.
-- **Release** (`.github/workflows/release.yml`): on `v*` tags or manual dispatch; builds `linux-x86_64` (ubuntu) and `macos-universal` (macos-15-intel, targets `aarch64-apple-darwin x86_64-apple-darwin`), packages `ph` + README/CHANGELOG + `hooks/` into `dist/*.tar.gz` with `.sha256`, uploads artifacts, then `softprops/action-gh-release@v2` publishes the GitHub Release with generated notes. Non-ubuntu legs are `continue-on-error` (release.yml:11).## 4. Verified Strengths
+- **Release** (`.github/workflows/release.yml`): on `v*` tags or manual dispatch; builds `linux-x86_64` (ubuntu) and `macos-universal` (macos-15-intel, targets `aarch64-apple-darwin x86_64-apple-darwin`), packages `ph` + README/CHANGELOG + `hooks/` into `dist/*.tar.gz` with `.sha256`, uploads artifacts, then `softprops/action-gh-release@v2` publishes the GitHub Release with generated notes. Non-ubuntu legs are `continue-on-error` (release.yml:11).
+
+## 4. Verified Strengths
 
 Every item below is backed by an exact `path:line` citation or a named test in this repository; no claim is inferred.
 
@@ -626,20 +632,16 @@ Non-negotiables:
 
 ### 7.1 Working-tree isolation
 
-Commands executed at T8 and their observed output:
+Commands executed at T6 and their observed output:
 
 - `git status --short` →
   ```text
-   M docs/ARCHITECTURE-REVIEW-2026-12-27.md
   ?? PLAN.md
   ?? PROGRESS.md
   ```
-  (the `M` is this final T8 append; flow auto-commits each step per `.flow.toml:14`, so T1–T7 are already committed on `flow/perform-a-read-only-comprehensiv-20261227`).
-- `git diff --name-only` →
-  ```text
-  docs/ARCHITECTURE-REVIEW-2026-12-27.md
-  ```
-- `git diff --name-only 9f63278d97b4eae59da1505c71609f22ce55c687..HEAD` (start-of-run HEAD → current HEAD) →
+  (the report itself is already committed: flow auto-commits each step per `.flow.toml:14`, so T1–T5 are committed on `flow/perform-a-read-only-comprehensiv-20261227`; only the flow-managed `PLAN.md`/`PROGRESS.md` remain untracked in the working tree).
+- `git diff --name-only` → *(empty — no uncommitted changes)*
+- `git diff --name-only 70f2db4c87c331657f5e55764e9d9f756bfc2d9f..HEAD` (start-of-run HEAD → current HEAD) →
   ```text
   docs/ARCHITECTURE-REVIEW-2026-12-27.md
   ```
@@ -658,6 +660,6 @@ Therefore **only this report** (plus flow-managed `PLAN.md`/`PROGRESS.md`) chang
 
 ### 7.4 Final summary & local-native benchmark note
 
-- **End timestamp (UTC)**: 2026-12-27T14:00:27Z (start: 2026-12-27T12:02:09Z; elapsed ≈ 1 h 58 min for T1–T8).
+- **End timestamp (UTC)**: 2026-12-27T14:56:26Z (start: 2026-12-27T14:43:15Z; elapsed ≈ 13 min for T1–T6).
 - **Deliverable**: `docs/ARCHITECTURE-REVIEW-2026-12-27.md` — Sections 1–7: exact LOC/history inventory, evidence rule, full CONTEXT/ADR alignment (0001–0008, 0010; missing 0009 flagged), architecture map across all flows and 7 direct crates, 8 evidence-backed strengths, severity-ordered issues (C1, H1–H5, M1–M6, L1–L3) with `path:line` citations, Impact/Effort/Trade-off table with 3 ready-to-run `flow` prompt blocks, and this verification section.
 - **Profile observation (`local-native`, native:parmenide)**: *inference* — the local-native runner delivered disciplined, source-cited analysis with zero speculative claims and zero accidental edits across 8,735 LOC of Rust/hook surface; wall-clock time was dominated by exhaustive manual line-level re-verification (notably the `docs/ARCHITECTURE.md` audit claims and ADR-0007/0008/0003 boundaries) rather than generation speed, which made the trade-off favorable for a read-only review where false positives are costlier than runtime.
