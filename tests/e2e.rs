@@ -363,13 +363,15 @@ fn e2e_memory_lifecycle_context_and_mcp_stdio() {
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"save_memory","arguments":{"content":"mcp saved credential note sk-proj-mcpSecretValue1234567890","project":"e2eproj"}}}"#,
         "\n",
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search_memories","arguments":{"query":"credential","project":"e2eproj"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"save_memory","arguments":{"content":"mcp sensitive note never sync","project":"e2eproj","sensitivity":"sensitive"}}}"#,
         "\n"
     );
     let mcp = run_ph(tmp.path(), &["mcp"], Some(mcp_input));
     assert!(mcp.status.success());
     let mcp_out = stdout_str(&mcp);
     let lines: Vec<&str> = mcp_out.lines().collect();
-    assert_eq!(lines.len(), 7);
+    assert_eq!(lines.len(), 8);
 
     let list_resp: Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 5);
@@ -400,6 +402,13 @@ fn e2e_memory_lifecycle_context_and_mcp_stdio() {
     assert!(!search_page["truncated"].as_bool().unwrap());
     assert!(search_page["next_offset"].is_null());
 
+    // Sensitive MCP memory must stay local and never reach /v1/proposals
+    let sens_resp: Value = serde_json::from_str(lines[7]).unwrap();
+    let sens_text = sens_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let sens_rec: Value = serde_json::from_str(sens_text).unwrap();
+    assert_eq!(sens_rec["hub_sync_status"].as_str().unwrap(), "local");
+    assert_eq!(sens_rec["sensitivity"].as_str().unwrap(), "sensitive");
+
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
     let proposals = captured.lock().unwrap();
@@ -410,6 +419,7 @@ fn e2e_memory_lifecycle_context_and_mcp_stdio() {
     assert!(all_proposals.contains("mcp saved credential note"));
     assert!(!all_proposals.contains(cli_secret));
     assert!(!all_proposals.contains(mcp_secret));
+    assert!(!all_proposals.contains("mcp sensitive note never sync"));
 
     assert!(run_ph(tmp.path(), &["memory", "undo", "1"], None)
         .status
