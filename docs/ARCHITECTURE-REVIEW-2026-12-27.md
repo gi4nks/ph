@@ -250,3 +250,92 @@ Every item below is backed by an exact `path:line` citation or a named test in t
 - Credential resolution is environment-first: `PH_API_KEY`/`PH_SAPIENS_TOKEN`/`PH_SAPIENS_URL`/`SAPIENS_URL` take precedence over config values (`resolve_sapiens_token`, `src/config.rs:160–161`; `resolve_sapiens_url`, `src/config.rs:152`), and `PH_HOME`/`PH_DB` override home/db locations (`src/config.rs:89,101`).
 - Secrets found in legacy `config.json` (`apiKey`, `sapiensToken`) are loaded but **never written back**: `skip_serializing` + legacy-deserializer fields (`src/config.rs:19–24,36–41`) with a deprecation warning pointing to env vars (`src/config.rs:56`).
 - Enforced by test: `never_serializes_secrets_and_loads_legacy_config` (`src/config.rs:290`) asserts the saved file contains neither the legacy secret values nor the `api_key`/`sapiens_token` keys, and that the file mode is `0600` on unix (`src/config.rs:117–121`).
+
+## 5. Issues, Bugs & Technical Debt — Part A (Critical/High and Medium-High)
+
+Severity-ordered, with exact `file:line`, verified impact, effort (S/M/L), and trade-off. Every claim below was re-verified against current code; stale `docs/ARCHITECTURE.md` audit-2026-12-24 assertions are explicitly corrected in M3 rather than repeated.
+
+### Critical
+
+**None verified in this scope.** The previously documented ADR-0007 redaction bypass (claimed at `docs/ARCHITECTURE.md:48,59`) is resolved in current code: `PhStore::apply_redaction` (`src/db.rs:438-444`) enforces redaction inside `record_interaction` (`src/db.rs:455-456`, before hashing/indexing) and `add_memory` (`src/db.rs:778`), initialized from `PhConfig::redact_secrets` via `open_with_config` (`src/db.rs:354-356,393-397`). Outbound Sapiens bodies are scrubbed by `redact_json_values` in `send_json` (`src/sapiens.rs:70-81,92-98`).
+
+### High
+
+#### H1 — Redactor prefix `break` suppresses shorter-prefix fallback; pattern coverage remains narrow (ADR-0007)
+
+- **Evidence**: `SECRET_PREFIXES` (`src/db.rs:139-150`, 10 fixed prefixes), `redact_secrets` (`src/db.rs:233-291`, unconditional `break` at `:281`), PEM matcher (`pem_header_end`, `src/db.rs:168-184`), ADR-0007:33-48,63-64.
+- **Verified impact**:
+  1. The prefix loop breaks as soon as a prefix *matches textually*, even if its minimum-tail/uppercase validation fails (`:263-282`), so shorter prefixes are never tried at that position. Concrete case: `sk-proj-123456` fails `sk-proj-` (6 < 16 required tail) yet would match `sk-` (tail `proj-123456` ≥ 7); it is persisted verbatim.
+  2. Unprefixed or differently delimited credentials are not detected: 40-char AWS secret access keys, generic `api_key=`/`password=` assignments, JWTs without `Bearer `, DB connection URIs with passwords, and `-----BEGIN PGP PRIVATE KEY BLOCK-----` (PEM matcher requires the exact suffix ` PRIVATE KEY-----`, `src/db.rs:170-184`).
+  3. All boundaries share this single function — adapters (`src/hook.rs:113-119`, `src/importer.rs:327-336,379-383`, `src/main.rs:705-709,1431-1435`, `src/mcp.rs:218-222`), store (`src/db.rs:438-444`), and remote (`src/sapiens.rs:70-81,171-175`) — so a miss propagates into `interactions`, `token_index` (`src/db.rs:504-530`), `memories`, and outbound Sapiens payloads. `redacts_secrets_and_preserves_normal_tokens` (`src/db.rs:1418-1462`) asserts only positive cases for the listed formats.
+- **Effort**: S for the `break` → `continue` fix on failed validation plus regression tests; M for additional secret classes/entropy heuristics.
+- **Trade-off**: Broader detection raises false positives on ordinary code and hashes; keeping strict `break` only makes sense on a *successful* replacement, not a failed candidate.
+
+#### H2 — MCP `save_memory` hardcodes `"normal"` sensitivity and bypasses the `sensitive` auto-sync guard
+
+- **Evidence**: `src/mcp.rs:214-247` (`"normal"` at `:246`, sync condition at `:233-235`), contrasted with `src/main.rs:711-724` (`sensitivity != "sensitive"` guard before `sapiens::propose_memory`) and `src/context.rs:39-42` (`sensitivity != "sensitive" && scope != "personal"` context filter).
+- **Verified impact**: An MCP client has no parameter to declare a memory sensitive. When `sapiens_auto_sync` is enabled and `resolve_sapiens_url(cfg).is_some()` (`src/mcp.rs:233`), every MCP-saved memory is proposed to `/v1/proposals` regardless of sensitivity, protected only by the narrow pattern redactor (H1). The CLI `ph memory add` path withholds `sensitive` records from remote sync (`src/main.rs:712`). This is a real cross-boundary inconsistency with ADR-0007's "every source produces consistent, safe records" mandate — distinct from the stale "MCP skips redaction" claim (pre-redaction does occur at `src/mcp.rs:218-222`).
+- **Effort**: S (add optional `sensitivity` to the `save_memory` inputSchema at `src/mcp.rs:117-129` and apply the same guard as `src/main.rs:712`).
+- **Trade-off**: Schema extension is backward compatible; clients must opt in to tagging, and sensitive memories remain locally stored only.
+
+#### H3 — `redact_secrets` has no environment override; opt-out changes dedup identity and never re-redacts stored data
+
+- **Evidence**: `PhConfig::redact_secrets` (`src/config.rs:40,83,107-121`); env overrides exist for `PH_HOME`, `PH_DB`, `PH_SAPIENS_URL`/`SAPIENS_URL`, `PH_SAPIENS_TOKEN`/`SAPIENS_TOKEN`, `PH_SAPIENS_SCOPE` (`src/config.rs:89,101,148-177`) but **not** for redaction; only `ph config set security_redact_secrets` mutates it (`src/main.rs:1009-1015`). `PhStore::set_redact_secrets` (`src/db.rs:425-436`) is a programmatic override always fed `cfg.redact_secrets` by adapters (`src/hook.rs:51`, `src/importer.rs:282,363`). Post-redaction hashing: `src/db.rs:455-457`.
+- **Verified impact**:
+  1. Per-invocation or CI control requires rewriting `~/.ph/config.json` (mode `0600`) while concurrent detached hook processes read it — no atomic, env-scoped toggle.
+  2. Because `compute_capture_hash` runs after `apply_redaction` (`src/db.rs:455-457`), toggling the flag changes the hash of any content containing recognized secrets, producing duplicate `interactions` rows and new `token_index` postings rather than dedup hits.
+  3. Setting `false` writes raw secrets into `interactions`, `token_index`, `memories`, and outbound Sapiens JSON (`src/sapiens.rs:92-98`); re-enabling redaction does **not** sweep or re-redact existing rows. ADR-0007:65-66 accepts the opt-out as neutral, but these dedup and persistence consequences are unaddressed.
+- **Effort**: S (`resolve_redact_secrets(cfg)` with an env var, wired into adapters and `open_with_config`); M (re-redaction pass plus hash reconciliation).
+- **Trade-off**: An env override aids hook/CI debugging but risks accidental secret persistence if exported globally; historical re-redaction would change dedup hashes and require care with `capture_hashes`.
+
+#### H4 — redb single-writer contention, full-index scan per ingest, and no schema version/migration path (ADR-0008)
+
+- **Evidence**: `OPEN_RETRY_BUDGET` 5 s / base 10 ms / cap 250 ms (`src/db.rs:12-14`), `open_backoff`/`is_open_lock_contention` (`src/db.rs:333-347`), `Database::create` retry loop (`src/db.rs:358-423`), `record_interaction` full `TOKEN_INDEX_TABLE` iteration (`src/db.rs:510-530`), table definitions and unconditional table creation (`src/db.rs:16-23,379-392`), `META_TABLE` keys limited to `next_interaction_id`/`next_memory_id`/`dropped_captures`/`sync_failures` (`src/db.rs:17-18,468-473,783-789`), `compact()` as sole maintenance API (`src/db.rs:1137-1139`, `src/main.rs:1639-1652`), detached hooks that return `0` immediately (`hooks/claude/ph-hook.sh:41-51`, `hooks/codex/ph-hook.sh:43-53`).
+- **Verified impact**:
+  1. Every capture performs a read pass over the entire `token_index` vocabulary to batch postings (`src/db.rs:511-521`), so write-transaction duration grows with vocabulary size and lengthens the window in which `DatabaseAlreadyOpen` occurs under concurrent hook bursts (`open_retries_lock_contention_with_backoff`, `src/db.rs:1798`). Once the 5 s budget is exhausted, `hook_failure` increments `dropped_captures` and exits 1 (`src/main.rs:402-436,479-492`), but the detached shell hook has already exited 0 — the loss is invisible unless `PH_DEBUG=1` (ADR-0008:37-45 partially mitigated, not eliminated).
+  2. There is no schema version key or migration routine: `open_with_redaction` opens 6 fixed `TableDefinition`s (`src/db.rs:379-392`) and relies on redb's table compatibility; any future schema change has no defined upgrade path. ADR-0008:63-72 describes postings batching as avoiding O(tokens²) re-reads (verified) but its scale-limits section (`:105-107`) still claims "one batched posting write per distinct token" without noting the full-vocabulary scan.
+  3. No backup/restore of the ACID file exists (`ph export` exports interaction JSON/Markdown only, `src/main.rs:1591-1638`).
+- **Effort**: M (index-locality improvement / migration framework / backup guidance).
+- **Trade-off**: Changing postings layout requires migrating existing databases; a shorter open-retry budget reduces hook latency at the cost of more dropped captures, and holding a read transaction across network calls would worsen single-writer contention.
+
+#### H5 — Unbounded reads, imports, and remote pushes; silent loss in `wrap_tool` and `import_tool`
+
+- **Evidence**: `collect_files` recursive `Vec<PathBuf>` (`src/importer.rs:23-35`), `fs::read_to_string` with no size cap (`src/importer.rs:302`), `parse_jsonl_turns` full `Vec` (`src/importer.rs:129,261`), silent `continue`s (`src/importer.rs:139-141,302-304`), `let _ = store.record_interaction(...)` (`src/importer.rs:386-393`), unbounded hook stdin read (`src/hook.rs:24-27`); full-table materialization before slicing in `list_recent_page` (`src/db.rs:559-588`), `list_memories_page` (`:824-849`), `search_memories_page` (`:865-897`), `pending_memories_page` (`:941-958`), `list_sessions_page` (`:1086-1135`), `unsynced_starred_interactions` (`:1141-1164`); `pending_memories_page(0, usize::MAX)` in `ph memory sync` (`src/main.rs:822-828`) and `ph remote push` (`src/main.rs:1282-1288`), sequential HTTP pushes (`src/main.rs:829-843,1289-1332`) with 10 s client timeout × 3 attempts (`src/sapiens.rs:17-25`).
+- **Verified impact**:
+  1. `ph import all` (`src/main.rs:1352-1371`) loads every discovered file's full text and all parsed turns into RAM with no byte/line/file-count cap; a large Claude/Codex history can exhaust memory. `run_hook` likewise buffers unlimited stdin (`src/hook.rs:26`).
+  2. `ph memory sync` and `ph remote push` materialize all pending memories and starred interactions and issue one blocking request per record; with offline Sapiens, worst-case wall time is ~30 s per failing record (unbounded in N), and no batching/cursor or concurrency cap exists. ADR-0008:97-98 acknowledges full-scan paging cost, but `usize::MAX` surrogate queries bypass bounded paging.
+  3. `wrap_tool` discards `record_interaction` errors (`src/importer.rs:386`), and `import_tool` silently skips unreadable files and malformed JSONL lines (`:302-304,139-141`) without incrementing `dropped_captures` (`src/db.rs:1204`) — contradicting ADR-0008:15-19,44-45 ("explicit rather than silent" capture loss). Store errors from `import_tool` *do* propagate via `?` (`src/importer.rs:337-344`), so the silent-loss claim applies specifically to wrap failures and per-file/line skips.
+- **Effort**: S (streaming/bounded file reads, bounded batch loops with offset cursor, propagate `record_dropped_capture` in wrap/import); M (streaming store pagination without full `Vec` materialization).
+- **Trade-off**: Batch cursors add state and multiple transactions; streaming reads directly over redb cursors while performing HTTP I/O would hold the single-writer lock, so bounded snapshot pages are preferable.
+
+### Medium-High
+
+#### M1 — BM25 collapses per-term IDF and query/limit sizes are unbounded (ADR-0003)
+
+- **Evidence**: `search_interactions` (`src/db.rs:590-664`): `candidate_df` accumulates one `idf` per query token (`:613-621`), then a single `base_idf` is reused for every query term's TF factor (`:646-652`); `tf` computed by linear scan of `doc_tokens` per query token (`:648`); ASCII-only `tokenize` (`src/db.rs:293-311`); empty-token fallback to `list_recent` (`src/db.rs:597-600`); MCP `limit` cast from `u64` without clamping (`src/mcp.rs:184`), consumed as `limit * 2` in `search_hybrid` (`src/db.rs:1010,1057`).
+- **Verified impact**: Multi-term queries sum IDF across all terms and apply that sum to each term, deviating from ADR-0003:17's per-term IDF BM25 definition and overweighting common terms; repeated query tokens are double-counted. Non-ASCII/CJK queries tokenize to an empty vector and silently fall back to recency ordering instead of relevance. No cap on query token count or `limit` means a long MCP query triggers O(q_tokens × candidates × doc_tokens) work, and large `limit * 2` can overflow.
+- **Effort**: S (per-term IDF map, query token and `limit` caps); M (Unicode-aware tokenizer).
+- **Trade-off**: Unicode tokenization invalidates existing `token_index` postings and needs a re-index pass; query caps may truncate legitimate long search strings.
+
+#### M2 — Hybrid RRF full-scans embeddings, silently ignores dimension mismatch, and never invalidates stale vectors (ADR-0003)
+
+- **Evidence**: `search_hybrid` (`src/db.rs:1002-1071`) iterates and JSON-deserializes every row of `EMBEDDINGS_TABLE` (`:1022-1028`); `cosine_similarity` returns `0.0` on length mismatch (`src/db.rs:313-331`); `store_embedding` validates no dimension (`src/db.rs:980-991`); `EmbedAll` only backfills records where `has_embedding` is false (`src/main.rs:1486-1521`, `src/db.rs:993-1000`); redaction on write (`src/db.rs:455-456,778`) has no embedding invalidation counterpart.
+- **Verified impact**: Every `--semantic`/`search_hybrid` call loads all vectors in full before truncation; changing `embed_model` leaves incompatible vectors that silently score 0.0 (graceful but undiagnosed degradation to BM25-only), and toggling `redact_secrets` leaves vectors derived from the original unredacted text. RRF consumes `text_hits` already truncated to `limit * 2` (`src/db.rs:1010`), so final fusion depends on that pre-cut.
+- **Effort**: M (store embedding dimension/model metadata, invalidation/re-embed path; bounded or ANN scan).
+- **Trade-off**: Re-embedding costs external LLM API calls; full exact scan remains simplest for local-first corpus sizes.
+
+#### M3 — `docs/ARCHITECTURE.md` audit-2026-12-24 claims are partially stale (re-verified)
+
+- **Evidence**: `docs/ARCHITECTURE.md:48` (ADR-0002 row), `:50` (ADR-0004 row), `:59-62` (Capture Adapters audit) vs. current code.
+- **Verified re-check**:
+  | Audit claim (`docs/ARCHITECTURE.md`) | Current status | Evidence |
+  |---|---|---|
+  | `:48` "redaction only in the 3 interaction adapters; `add_memory`, MCP `save_memory`, `analyze --save`, `remote push` do not redact" | **Stale / false** — ADR-0007 store-boundary redaction and remote scrubbing are implemented | `src/db.rs:438,455-456,778`, `src/mcp.rs:218-222`, `src/main.rs:705-709,1431-1435`, `src/sapiens.rs:70-81,92-98` |
+  | `:50` "`save_memory` ... skips redaction" | **Half stale** — redaction is applied; hardcoded `"normal"` sensitivity remains (H2) | `src/mcp.rs:218-222,246` |
+  | `:59` "`cfg.redact_secrets` ... no env override"; 5 adapter `db::redact_secrets` calls before hashing/insertion | **Still accurate** (flag precedence); adapter calls now redundant with store boundary | `src/config.rs:40,107-121`, `src/hook.rs:51,113-119`, `src/importer.rs:282,327-336`, `src/db.rs:455-456` |
+  | `:60` native shell hooks "no status check, no `wait`, all errors discarded" | **Stale** — `PH_DEBUG` synchronous path, temp stderr file, exit-code propagation exist | `hooks/claude/ph-hook.sh:6-51`, `hooks/codex/ph-hook.sh:6-53` (detached default still loses errors unless `PH_DEBUG=1`, see H4) |
+  | `:61` OpenCode plugin spawns `ph log` and ignores errors | **Stale / false** — plugin spawns `['hook', 'opencode']`, captures stderr, surfaces spawn/error diagnostics | `hooks/opencode/ph-plugin.ts:67-107`; `CHANGELOG.md` v2.1.1 |
+  | `:62` `wrap_tool` ignores record errors; `import_tool` `continue`s on unreadable/malformed input | **Still accurate** (H5) | `src/importer.rs:139-141,302-304,386-393` |
+- **Verified impact**: Reviewers relying on the 2026-12-24 audit may "repair" already-fixed redaction paths or reintroduce the old `ph log` plugin bug; conversely, the still-accurate silent-error and env-override caveats remain unaddressed.
+- **Effort**: S (refresh the ADR matrix and Capture Adapters audit section).
+- **Trade-off**: None — documentation-only correction.
